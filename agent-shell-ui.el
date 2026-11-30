@@ -171,11 +171,9 @@ inserts the new chunk at the end of the body region without disturbing
 already-rendered content, so `agent-shell-markdown' frozen ranges
 stay intact and streaming append is O(new-chunk) rather than
 O(accumulated-body).  Label-only updates leave the body untouched."
-  (let* ((window (get-buffer-window (current-buffer)))
-         (saved-window-start (and window (window-start window)))
-         ;; Marker so it survives the edits made while updating the block.
-         ;; Bound out here so the unwind form below can release it.
-         (block-end nil))
+  (let (;; Marker so it survives the edits made while updating the block.
+        ;; Bound out here so the unwind form below can release it.
+        (block-end nil))
     (unwind-protect
         (save-mark-and-excursion
           (let* ((inhibit-read-only t)
@@ -416,9 +414,7 @@ O(accumulated-body).  Label-only updates leave the body untouched."
                                            (cons :end padding-end))))
                     (cons :group-header (map-elt group-header :range))))))
       (when (markerp block-end)
-        (set-marker block-end nil))
-      (when window
-        (set-window-start window saved-window-start t)))))
+        (set-marker block-end nil)))))
 
 (defun agent-shell-ui--read-fragment-labels (block-start block-end)
   "Return alist with :label-left and :label-right strings (no properties).
@@ -1049,8 +1045,12 @@ collapsing closes them all.
   ;; The group and both children are now expanded."
   (when include-children
     (save-mark-and-excursion
-      (dolist (child (agent-shell-ui--group-children
-                      :group-qualified-id group-qualified-id))
+      ;; Last to first: expanding runs
+      ;; `agent-shell-ui-post-expand-fragment-at-point-hook', which may
+      ;; resize the body (markdown rendering does) and shift every child
+      ;; below it, leaving their enumerated positions stale (issue #945).
+      (dolist (child (seq-reverse (agent-shell-ui--group-children
+                                   :group-qualified-id group-qualified-id)))
         (unless (eq (and (map-elt (get-text-property (map-elt child :start)
                                                      'agent-shell-ui-state)
                                   :collapsed)
@@ -1493,6 +1493,7 @@ After toggling, point returns to its starting position, except when the
 action collapsed the fragment from inside the body — that position is
 now invisible, so point moves to the start of the title line instead.
 Silent no-op when no fragment exists at or after point."
+  (declare (modes agent-shell-ui-mode))
   (interactive "P")
   (when-let* ((origin (point))
               (target (agent-shell-ui--enclosing-fragment-position)))
@@ -1570,6 +1571,7 @@ see,\" regardless of any manual folds in place.
 
 Fragments whose `:navigatable' flag is nil (e.g. inline message chunks)
 are skipped — they have no fold indicator to act on."
+  (declare (modes agent-shell-ui-mode))
   (interactive)
   (let* ((target-collapsed
           (pcase agent-shell-ui--fold-toggle-state
@@ -1664,6 +1666,7 @@ Skips blocks hidden inside a collapsed group (see
 
 (defun agent-shell-ui-forward-block ()
   "Jump to the next block."
+  (declare (modes agent-shell-ui-mode))
   (interactive)
   (when-let* ((start-point (point))
               (found (save-mark-and-excursion
@@ -1683,6 +1686,7 @@ Skips blocks hidden inside a collapsed group (see
 
 When point is strictly inside a navigatable block, jump to that
 block's beginning instead of the previous block."
+  (declare (modes agent-shell-ui-mode))
   (interactive)
   (when-let* ((start-point (point))
               (found (save-mark-and-excursion
@@ -1857,6 +1861,7 @@ every fragment isearch opened folds back."
 (define-minor-mode agent-shell-ui-mode
   "Minor mode for SUI block navigation."
   :lighter " SUI"
+  :interactive (agent-shell-mode agent-shell-viewport-view-mode)
   :keymap agent-shell-ui-mode-map
   (if agent-shell-ui-mode
       (progn

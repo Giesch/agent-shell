@@ -52,6 +52,7 @@
 
 (declare-function agent-shell-subscribe-to "agent-shell")
 (declare-function agent-shell-unsubscribe "agent-shell")
+(declare-function agent-shell--text-change-unsafe-p "agent-shell")
 
 (defvar agent-shell--state)
 (defvar agent-shell-show-busy-indicator)
@@ -104,21 +105,36 @@ dots)."
                  (function :tag "Function"))
   :group 'agent-shell)
 
-(defcustom agent-shell-chat-label-function #'agent-shell-chat--boxed-label
+(defcustom agent-shell-chat-label-function #'agent-shell-chat-boxed-label
   "Function returning a chat label (\"Me\" or the agent's name).
 
 Called with an alist, for example:
 
   \\='((:text . \"Me\")
-    (:role . user))
+    (:role . user)
+    (:prompt-start . 1234)
+    (:steered . nil))
 
 :role is `user' for the \"Me\" label and `agent' for the agent's.
+
+:steered is non-nil for the \"Me\" label of a prompt steered into a
+running turn (see `agent-shell-prompt-steer').
+
+:prompt-start is where the turn's prompt starts (as in
+`agent-shell-prompt-ranges'), shared by both of its labels.  nil for the
+live prompt, which is not a turn until submitted.  Current for this call
+only, as text above can still change, so keep any per-turn details (e.g.
+times recorded from `agent-shell-subscribe-to' events) as text
+properties there, which travel with the turn, rather than keyed by the
+number.
+
+Called on every relabel, so should be cheap.
 
 Should return a single-line string, propertized as the label is to be
 drawn.  A `display' property is honored, so the label can be drawn as an
 image (e.g. an SVG badge).
 
-See `agent-shell-chat--boxed-label' for the default."
+See `agent-shell-chat-boxed-label' for the default."
   :type 'function
   :group 'agent-shell)
 
@@ -161,6 +177,10 @@ to the background); `:box' t adds a border in the foreground color."
 
 (defvar-local agent-shell-chat--relabel-timer nil
   "Pending coalesced relabel timer for this buffer, or nil.")
+
+(defvar-local agent-shell-chat--earliest-change nil
+  "Earliest position changed since the last relabel, or nil for anywhere.
+See `agent-shell-chat--schedule-relabel-for-change'.")
 
 (defvar comint-last-prompt)
 
@@ -243,30 +263,38 @@ A hint only: see `agent-shell-chat--find-live-marker-overlay'.")
 
 ;;; Labels
 
-(defun agent-shell-chat--label (text role)
+(cl-defun agent-shell-chat--label (&key text role prompt-start steered)
   "Return the chat label for TEXT, as `agent-shell-chat-label-function' draws it.
 
-ROLE is `user' or `agent'.
+ROLE is `user' or `agent'.  PROMPT-START is where the turn's prompt
+starts, or nil when the label stands for no turn yet.  STEERED is
+non-nil for a prompt steered into a running turn.
 
-For example, (agent-shell-chat--label \"Me\" \\='user) returns \" Me \" in
-`agent-shell-chat-me-label' by default."
+For example, (agent-shell-chat--label :text \"Me\" :role \\='user) returns
+\" Me \" in `agent-shell-chat-me-label' by default."
   (funcall agent-shell-chat-label-function
            (list (cons :text text)
-                 (cons :role role))))
+                 (cons :role role)
+                 (cons :prompt-start prompt-start)
+                 (cons :steered steered))))
 
-(defun agent-shell-chat--boxed-label (label)
+(defun agent-shell-chat-boxed-label (label)
   "Return LABEL's text padded and propertized as a boxed badge.
 
 The default `agent-shell-chat-label-function'.  The face is picked by
 LABEL's :role (see `agent-shell-chat-me-label' and
 `agent-shell-chat-agent-label'), and carries the box.
 
+A :steered label is followed by \"steer\", outside the badge.
+
 For example, over \\='((:text . \"Me\") (:role . user)) returns \" Me \"
-in `agent-shell-chat-me-label'."
-  (propertize (format " %s " (map-elt label :text))
-              'face (if (eq (map-elt label :role) 'user)
-                        'agent-shell-chat-me-label
-                      'agent-shell-chat-agent-label)))
+in `agent-shell-chat-me-label', and \" Me  steer\" when :steered too."
+  (concat (propertize (format " %s " (map-elt label :text))
+                      'face (if (eq (map-elt label :role) 'user)
+                                'agent-shell-chat-me-label
+                              'agent-shell-chat-agent-label))
+          (when (map-elt label :steered)
+            (propertize " steer" 'face 'default))))
 
 (defun agent-shell-chat--row-props (row)
   "Return overlay properties drawing label ROW on the position it covers.
@@ -729,17 +757,65 @@ label with no newline returns it unchanged as a single row."
               (unless (string-empty-p tail)
                 (list tail))))))
 
-(defun agent-shell-chat--gc-overlays (tags kept)
+(defun agent-shell-chat--gc-overlays (tags kept &optional from)
   "Delete label overlays of TAGS not in KEPT (a list of overlays).
 Removes stale labels whose prompt run or marker was deleted (e.g. a live
 prompt a `session/push' removed), which relabeling would not otherwise
-reach."
-  (dolist (overlay (overlays-in (point-min) (point-max)))
+reach.  With FROM, only sweeps overlays starting at or after FROM."
+  (dolist (overlay (overlays-in (or from (point-min)) (point-max)))
     (when (and (memq (overlay-get overlay 'agent-shell-chat--tag) tags)
+               (>= (overlay-start overlay) (or from (point-min)))
                (not (memq overlay kept)))
       (delete-overlay overlay))))
 
-(defun agent-shell-chat--label-prompts ()
+(defun agent-shell-chat--last-marker-start ()
+  "Return the start of the buffer's last end-of-prompt marker, or nil.
+
+For example, over \"Claude> hi\\n<shell-maker-end-of-prompt>\" (a real,
+propertized marker) returns 12."
+  (save-excursion
+    (goto-char (point-max))
+    (let ((found nil))
+      (while (and (not found)
+                  (re-search-backward "<shell-maker-end-of-prompt>" nil t))
+        (setq found (and (get-text-property (point) 'shell-maker--marker)
+                         (point))))
+      found)))
+
+(defun agent-shell-chat--prompt-start-before (position)
+  "Return the start of the last prompt before POSITION, or nil.
+
+Walks `field' boundaries back from POSITION until one follows
+prompt-faced text, the test `agent-shell-prompt-ranges' applies going
+forward.  Only the text between that prompt and POSITION is walked.
+
+For example, over \"Claude> hi\\n<shell-maker-end-of-prompt>\" with
+POSITION at the marker returns 1."
+  (let ((found nil))
+    (while (and (not found) (> position (point-min)))
+      (setq position (previous-single-property-change position 'field nil
+                                                      (point-min)))
+      (when (and (> position (point-min))
+                 (agent-shell--prompt-face-p
+                  (get-text-property (1- position) 'font-lock-face)))
+        (setq found (or (previous-single-property-change position
+                                                         'font-lock-face)
+                        (point-min)))))
+    found))
+
+(defun agent-shell-chat--prompt-ranges (&optional from)
+  "Return `agent-shell-prompt-ranges' starting at the last prompt before FROM.
+
+Without FROM, or with no prompt before it, returns them all.
+
+For example, with FROM at the last turn's end-of-prompt marker, returns
+the ranges of that turn's prompt and any prompts after it."
+  (save-restriction
+    (when-let* ((start (and from (agent-shell-chat--prompt-start-before from))))
+      (narrow-to-region start (point-max)))
+    (agent-shell-prompt-ranges)))
+
+(defun agent-shell-chat--label-prompts (&optional from)
   "Overlay each prompt run in the current buffer.
 
 Every prompt run shows a `Me' label.  A submitted turn's input follows
@@ -766,12 +842,20 @@ a submitted turn's indent) is the prompt's single-row `display'.  The
 overlay reaches back over blank and invisible preamble text so no empty
 rows show above the label.  Keeping the multi-row label out of `display'
 is essential: point in covered prompt text would otherwise draw its
-cursor on the label row.  Updates in place."
+cursor on the label row.  Updates in place.
+
+With FROM (where an end-of-prompt marker starts), only overlays the
+prompt runs after it.  Nothing before a marker affects the layout after
+it, so the result matches overlaying every run."
   (save-excursion
-    (let ((ranges (agent-shell-prompt-ranges))
+    (let ((ranges (agent-shell-chat--prompt-ranges from))
           (prev-end nil)
           (pending-lead nil)
           (kept nil))
+      (while (and from ranges
+                  (< (map-elt (car ranges) :prompt-start) from))
+        (setq prev-end (map-elt (car ranges) :prompt-end))
+        (setq ranges (cdr ranges)))
       (while ranges
         (let* ((range (car ranges))
                (pos (map-elt range :prompt-start))
@@ -839,13 +923,25 @@ cursor on the label row.  Updates in place."
                (start (cond (leading (point-min))
                             (keep-term (1+ raw-start))
                             (t raw-start)))
+               ;; A steered prompt's input opens with a `[steer] ' prefix
+               ;; (see `agent-shell-experimental--render-steered-prompt').
+               ;; The label says so instead, so it is hidden with the prompt.
+               (steered (and (not live)
+                             (get-text-property run-end 'agent-shell-steer-prefix)))
                ;; The live prompt keeps its in-progress input (never swallow
                ;; it); a submitted turn swallows the input's leading blank lines.
                (end (if (or blank live) run-end
                       (save-excursion (goto-char run-end)
+                                      (when steered
+                                        (goto-char (next-single-property-change
+                                                    run-end 'agent-shell-steer-prefix
+                                                    nil input-end)))
                                       (skip-chars-forward " \t\n")
                                       (point))))
-               (me-label (agent-shell-chat--label "Me" 'user))
+               (me-label (agent-shell-chat--label :text "Me"
+                                                  :role 'user
+                                                  :prompt-start (unless live pos)
+                                                  :steered steered))
                ;; Face the padding and marker `default' so they do not inherit
                ;; the covered text's face: a display string's unfaced chars
                ;; take the face of the text they replace, and after a code
@@ -1105,20 +1201,20 @@ cursor on the label row.  Updates in place."
       ;; Drop stale labels whose prompt run was deleted (e.g. a live prompt a
       ;; `session/push' removed) and which no label above reached.
       (agent-shell-chat--gc-overlays '(me me-label me-surplus me-input me-draft)
-                                     kept)
+                                     kept from)
       ;; Labels from before chat overlays stopped using `category': an upgrade
       ;; reloads this file into a running session (see
       ;; `package--reload-previously-loaded'), where relabeling no longer
       ;; recognises them and they render the label a second time.
       ;; TODO: Remove after 2026-09-28.
-      (dolist (overlay (overlays-in (point-min) (point-max)))
+      (dolist (overlay (unless from (overlays-in (point-min) (point-max))))
         (when (memq (overlay-get overlay 'category)
                     '(agent-shell-chat-me agent-shell-chat-me-label
                                           agent-shell-chat-me-surplus
                                           agent-shell-chat-me-input))
           (delete-overlay overlay))))))
 
-(defun agent-shell-chat--label-responses ()
+(defun agent-shell-chat--label-responses (&optional from)
   "Overlay the agent label before every response in the current buffer.
 
 Anchored on the invisible `<shell-maker-end-of-prompt>' marker.  Hides
@@ -1126,15 +1222,29 @@ the marker and the extra blank lines around it with a `display' of \"\",
 and renders the label via a `before-string' padded by one blank line on
 each side.  Keeps the input's line terminator visible: hiding that
 newline would merge the input line into the response for line motion
-\(e.g. `end-of-visual-line').  Updates in place; idempotent."
+\(e.g. `end-of-visual-line').  Updates in place; idempotent.
+
+With FROM (where an end-of-prompt marker starts), only overlays the
+responses from that marker on."
   (save-excursion
-    (goto-char (point-min))
-    (let ((label (agent-shell-chat--label
-                  (agent-shell-chat--agent-name) 'agent))
+    (goto-char (or from (point-min)))
+    (let ((name (agent-shell-chat--agent-name))
+          (ranges (agent-shell-chat--prompt-ranges from))
           (kept nil))
       (while (agent-shell-chat--search-marker-forward)
+        ;; Step to the prompt this response answers: the last one before its
+        ;; marker.  Markers are found in order, so the walk never backs up.
+        (while (and (cadr ranges)
+                    (< (map-elt (cadr ranges) :prompt-start) (match-beginning 0)))
+          (setq ranges (cdr ranges)))
         (let* ((mbeg (match-beginning 0))
                (mend (match-end 0))
+               (label (agent-shell-chat--label
+                       :text name
+                       :role 'agent
+                       :prompt-start (when-let* ((prompt-start (map-elt (car ranges) :prompt-start))
+                                                 ((< prompt-start mbeg)))
+                                       prompt-start)))
                (end (save-excursion
                       (goto-char mend)
                       ;; Swallow the response's leading blank lines, but stop
@@ -1242,9 +1352,9 @@ newline would merge the input line into the response for line motion
                              ;; which the response has no call for.
                              (cons 'priority nil)))
                kept)))))
-      (agent-shell-chat--gc-overlays '(agent) kept)
+      (agent-shell-chat--gc-overlays '(agent) kept from)
       ;; TODO: Remove after 2026-09-28 (see `agent-shell-chat--label-prompts').
-      (dolist (overlay (overlays-in (point-min) (point-max)))
+      (dolist (overlay (unless from (overlays-in (point-min) (point-max))))
         (when (eq (overlay-get overlay 'category) 'agent-shell-chat-agent)
           (delete-overlay overlay))))))
 
@@ -1262,14 +1372,15 @@ overlay left on that text would keep showing a live label."
                                 ranges)))
         (delete-overlay overlay)))))
 
-(defun agent-shell-chat--relabel ()
+(defun agent-shell-chat--relabel (&optional from)
   "Apply the `Me' and agent labels to the current buffer (idempotent).
-Scans the whole buffer; cheap in practice since it walks property
-changes and skips already-labeled runs, but could be scoped to the
-active turn if it ever shows on very long conversations."
-  (agent-shell-chat--label-prompts)
-  (agent-shell-chat--delete-orphan-me-overlays)
-  (agent-shell-chat--label-responses))
+With FROM (where an end-of-prompt marker starts), only from it on.
+A whole-buffer relabel also deletes orphaned `Me' overlays; prompt
+reprints schedule one (see `agent-shell-chat--after-output-filter')."
+  (agent-shell-chat--label-prompts from)
+  (unless from
+    (agent-shell-chat--delete-orphan-me-overlays))
+  (agent-shell-chat--label-responses from))
 
 (defun agent-shell-chat--relabel-all ()
   "Relabel every labeled shell buffer.
@@ -1281,25 +1392,83 @@ flips between hidden and `Me' immediately across all shells."
         (agent-shell-chat--relabel)))))
 
 (defun agent-shell-chat--relabel-buffer (buffer)
-  "Relabel BUFFER, clearing its pending relabel timer."
+  "Relabel BUFFER, clearing its pending relabel timer.
+
+Retries shortly instead when run mid-redisplay (see
+`agent-shell--text-change-unsafe-p').
+
+Relabels only the last turn when every change since the previous
+relabel came after that turn's end-of-prompt marker, and the whole
+buffer otherwise."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (setq agent-shell-chat--relabel-timer nil)
-      (agent-shell-chat--relabel))))
+      (if (agent-shell--text-change-unsafe-p)
+          (setq agent-shell-chat--relabel-timer
+                (run-at-time 0.05 nil #'agent-shell-chat--relabel-buffer buffer))
+        (let ((from (when-let* ((change agent-shell-chat--earliest-change)
+                                (marker (agent-shell-chat--last-marker-start))
+                                ((<= marker change)))
+                      marker)))
+          (setq agent-shell-chat--relabel-timer nil)
+          (setq agent-shell-chat--earliest-change nil)
+          (agent-shell-chat--relabel from))))))
 
 (defun agent-shell-chat--schedule-relabel (&rest _)
-  "Schedule a coalesced, deferred relabel of the current buffer.
+  "Schedule a coalesced, deferred relabel of the whole current buffer.
+
+Runs from `shell-maker-finish-output-hook' (`clear' and turn ends).
+Ignores its arguments: shells enabled by an earlier chat mode still
+call it from their event subscription and `agent-shell-section-functions',
+passing an event or range."
+  (agent-shell-chat--schedule-relabel-for-change nil))
+
+(defun agent-shell-chat--schedule-relabel-for-change (position)
+  "Schedule a coalesced, deferred relabel covering a change at POSITION.
+
+POSITION is the earliest change, or nil when the change could be
+anywhere.  Calls made before the relabel runs merge: the smallest
+POSITION wins, and any nil makes it relabel the whole buffer (see
+`agent-shell-chat--relabel-buffer').
 
 Deferred so the triggering change's own text properties (e.g. the prompt
 face shell-maker applies after inserting) are in place; coalesced so a
-burst yields a single relabel.  Runs from the event subscription (which
-covers submissions, streaming, turn completion and `session-restored'),
-`shell-maker-finish-output-hook' (`clear') and
-`agent-shell-section-functions' (fragments rendered with no event)."
-  (when (and agent-shell-chat--labeled
-             (not agent-shell-chat--relabel-timer))
-    (setq agent-shell-chat--relabel-timer
-          (run-at-time 0 nil #'agent-shell-chat--relabel-buffer (current-buffer)))))
+burst yields a single relabel.
+
+For example, calls at 120 then 80 leave 80 as the earliest change, and
+calls at 120 then nil leave nil."
+  (when agent-shell-chat--labeled
+    (setq agent-shell-chat--earliest-change
+          (cond ((not agent-shell-chat--relabel-timer) position)
+                ((and position agent-shell-chat--earliest-change)
+                 (min position agent-shell-chat--earliest-change))))
+    (unless agent-shell-chat--relabel-timer
+      (setq agent-shell-chat--relabel-timer
+            (run-at-time 0 nil #'agent-shell-chat--relabel-buffer (current-buffer))))))
+
+(defun agent-shell-chat--relabel-after-event (event)
+  "Schedule a relabel for shell EVENT.
+
+Streamed output (`agent-message-chunk', `tool-call-update') lands in
+the last turn, so only that turn is relabeled.  Any other event
+relabels the whole buffer.
+
+For example, \\='((:event . agent-message-chunk)) relabels the last turn,
+and \\='((:event . input-submitted)) the whole buffer."
+  (agent-shell-chat--schedule-relabel-for-change
+   (when (memq (map-elt event :event) '(agent-message-chunk tool-call-update))
+     (point-max))))
+
+(defun agent-shell-chat--relabel-after-section (range)
+  "Schedule a relabel for a fragment rendered over RANGE.
+
+Relabels from the fragment's block start, which also covers fragments
+rendered with no event (the live prompt's label would otherwise hide
+them).  A fragment in an earlier turn relabels the whole buffer.
+
+For example, over \\='((:block . ((:start . 120) (:end . 180)))) schedules
+a relabel covering a change at 120."
+  (agent-shell-chat--schedule-relabel-for-change
+   (map-nested-elt range '(:block :start))))
 
 (defun agent-shell-chat--after-output-filter (process &rest _)
   "Schedule a relabel in PROCESS's buffer when the prompt has been reprinted.
@@ -1338,7 +1507,7 @@ replaced by the label, a blank line, and the marker the input follows:
     ;; Laid out as the shell lays out its own live prompt, without its
     ;; leading pad: nothing sits above this one to separate it from.
     (overlay-put overlay 'before-string
-                 (concat (agent-shell-chat--label "Me" 'user)
+                 (concat (agent-shell-chat--label :text "Me" :role 'user)
                          (propertize "\n\n" 'face 'default)
                          (propertize (concat agent-shell-chat--body-indent
                                              agent-shell-chat--prompt)
@@ -1377,11 +1546,11 @@ otherwise hide."
     (setq-local agent-shell-chat--subscription
                 (agent-shell-subscribe-to
                  :shell-buffer (current-buffer)
-                 :on-event #'agent-shell-chat--schedule-relabel))
+                 :on-event #'agent-shell-chat--relabel-after-event))
     (add-hook 'shell-maker-finish-output-hook
               #'agent-shell-chat--schedule-relabel nil t)
     (add-hook 'agent-shell-section-functions
-              #'agent-shell-chat--schedule-relabel nil t)
+              #'agent-shell-chat--relabel-after-section nil t)
     (add-hook 'agent-shell-prompt-queue-setup-minibuffer-functions
               #'agent-shell-chat--decorate-queued-prompt)))
 
@@ -1390,7 +1559,7 @@ otherwise hide."
   (remove-hook 'shell-maker-finish-output-hook
                #'agent-shell-chat--schedule-relabel t)
   (remove-hook 'agent-shell-section-functions
-               #'agent-shell-chat--schedule-relabel t)
+               #'agent-shell-chat--relabel-after-section t)
   (when agent-shell-chat--subscription
     (agent-shell-unsubscribe :subscription agent-shell-chat--subscription))
   (when (timerp agent-shell-chat--relabel-timer)
@@ -1413,6 +1582,7 @@ otherwise hide."
   (kill-local-variable 'agent-shell-chat--subscription)
   (kill-local-variable 'agent-shell-chat--relabel-timer)
   (kill-local-variable 'agent-shell-chat--last-prompt-end)
+  (kill-local-variable 'agent-shell-chat--earliest-change)
   (kill-local-variable 'agent-shell-chat--live-marker-overlay)
   (kill-local-variable 'agent-shell-chat--labeled))
 
@@ -1430,6 +1600,7 @@ through the bar instead.
 Enable it for new shells by default with `agent-shell-chat-mode-enabled'."
   :lighter nil
   :group 'agent-shell
+  :interactive (agent-shell-mode)
   (cond
    ((not agent-shell-chat-mode)
     (agent-shell-chat--disable))

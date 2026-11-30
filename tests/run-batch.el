@@ -17,7 +17,7 @@
 (defconst agent-shell-tests--root
   (expand-file-name ".." (file-name-directory (or load-file-name buffer-file-name))))
 
-(defconst agent-shell-tests--parent-revisions '("ebcb74e390cb4e23cf5095fc01fffc06e8125c9a" "5f3a8525c979ff92de0de951c9bf41e681c6b2c5")
+(defconst agent-shell-tests--parent-revisions '("081742e4094a05c05570a7db247a335595b44069" "8b7b4325a4d4f076cb0b6c7fb75aca2a922a70b0")
   "Fork and pinned upstream revisions whose tests must be retained.")
 
 (defconst agent-shell-tests--required-tests
@@ -26,21 +26,18 @@
   "Tests which must be selected, completed, and not skipped.")
 
 (defvar agent-shell-tests--superseded-tests
-  '((agent-shell-chat-prompt-face-p-test
-     agent-shell--prompt-face-p-test
-     "Checks prompt-face recognition through the shared core helper.")
-    (agent-shell-chat-prompt-runs-test
-     agent-shell-prompt-ranges-test
-     "Checks ordered prompt boundaries through the shared range API used by chat rendering.")
-    (agent-shell-markdown-link-hints-where-it-lands
-     agent-shell-markdown-link-hints-its-target
-     "Checks link hints naming their destination with the updated target wording.")
-    (agent-shell-markdown-link-help-echo-says-where-it-lands
-     agent-shell-markdown-link-help-echo-names-its-target
-     "Checks help-echo destination text with the updated target wording.")
-    (agent-shell-chat-label-is-before-string-test
+  '((agent-shell-chat-label-is-before-string-test
      agent-shell-chat-label-below-content-renders-once-test
-     "Checks one heading below its content with both position-backed rows and fallback strings; the old assertion required before-string storage."))
+     "Checks one heading below its content with both position-backed rows and fallback strings; the old assertion required before-string storage.")
+    (agent-shell-markdown-convert-link-with-bold-inside-untouched
+     agent-shell-markdown-convert-link-with-bold-inside
+     "Upstream 8622ec5 renamed it when bold inside link text started rendering; it still checks the link conversion.")
+    (agent-shell-markdown-list-joins-bold-numbered-items
+     agent-shell-markdown-list-keeps-bold-numbered-lines-apart
+     "Upstream e52826f stopped treating bold numbered lines as list items; the replacement checks those lines stay separate.")
+    (agent-shell--initiate-session-fork-by-id-resumes-fork-test
+     agent-shell--initiate-session-fork-by-id-restore-history-test
+     "Upstream 4deefe3 replaced resume-after-fork with an optional load; the replacement covers fork-only, load success, and staying on the fork when load fails."))
   "Explicit coverage mappings: (OLD NEW REASON).
 NEW must be a candidate test and REASON must explain the equivalent coverage.
 Do not use this to waive missing coverage.")

@@ -4,19 +4,19 @@
 
 ;; Author: Alvaro Ramirez https://xenodium.com
 ;; URL: https://github.com/xenodium/agent-shell
-;; Version: 0.90.1
-;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.2") (acp "0.17.1"))
+;; Version: 0.99.5
+;; Package-Requires: ((emacs "29.1") (shell-maker "0.98.3") (acp "0.20.1"))
 
-(defconst agent-shell--version "0.90.1")
+(defconst agent-shell--version "0.99.5")
 
 ;; Minimum dependency versions, as declared in the `Package-Requires'
 ;; header above.  Package managers that resolve versions enforce the
 ;; header on install; those that only resolve dependency names (straight.el,
 ;; for one) leave `agent-shell--start' as the sole check, so keep these two
 ;; in sync with it.
-(defconst agent-shell--shell-maker-minimum-version "0.98.2")
+(defconst agent-shell--shell-maker-minimum-version "0.98.3")
 
-(defconst agent-shell--acp-minimum-version "0.17.1")
+(defconst agent-shell--acp-minimum-version "0.20.1")
 
 ;; This package is free software; you can redistribute it and/or modify
 ;; it under the terms of the GNU General Public License as published by
@@ -74,6 +74,7 @@
 (require 'agent-shell-cursor)
 (require 'agent-shell-deepseek)
 (require 'agent-shell-devcontainer)
+(require 'agent-shell-devin)
 (require 'agent-shell-diff)
 (require 'agent-shell-dnd)
 (require 'agent-shell-elicitation)
@@ -109,6 +110,10 @@
 (require 'shell-maker)
 (require 'svg nil :noerror)
 (require 'transient)
+
+;; Optional system sleep integration (available in Emacs 31.1+).
+(declare-function system-sleep-block-sleep "system-sleep")
+(declare-function system-sleep-unblock-sleep "system-sleep")
 
 ;; Optional flycheck integration (used in agent-shell--get-flycheck-error-context)
 (declare-function flycheck-overlay-errors-at "flycheck" (pos))
@@ -353,13 +358,39 @@ are applied.  Each function is called with a range alist containing:
   :type 'hook
   :group 'agent-shell)
 
+(defcustom agent-shell-notice-filter-function nil
+  "Function to filter or transform notices before they are displayed.
+
+Notices are errors and stderr output reported by the agent, shown
+under the \"Notices\" section.
+
+When nil, all notices are displayed unchanged.
+
+Otherwise called with an alist containing:
+
+  :text  The notice text, without its trailing newline.  Agent stderr
+         is delivered one line per notice.
+
+Return the text to display (possibly modified), or nil to drop the
+notice.
+
+For example, to drop idle-compaction notices:
+
+  (setq agent-shell-notice-filter-function
+        (lambda (notice)
+          (unless (string-prefix-p \"[idle-compaction]\"
+                                   (map-elt notice :text))
+            (map-elt notice :text))))"
+  :type '(choice (const :tag "Display all" nil) function)
+  :group 'agent-shell)
+
 (defcustom agent-shell-highlight-blocks t
   "Whether or not to highlight source blocks."
   :type 'boolean
   :group 'agent-shell)
 
 (defvar agent-shell--stream-render-interval 0.05
-  "Seconds to coalesce streamed message chunks before rendering them.
+  "Seconds to coalesce streamed message and thought chunks before rendering.
 
 Batching avoids re-rendering a growing markdown body on every chunk.
 Other fragment or plain text updates flush pending chunks first,
@@ -474,10 +505,12 @@ bullet, while a body of prose is untouched."
                     (save-excursion
                       (goto-char (point-max))
                       (beginning-of-line)
-                      (and (looking-at-p
+                      (and (looking-at
                             agent-shell-markdown--list-item-last-line-regexp)
                            (not (get-text-property
-                                 (point) 'agent-shell-markdown-list-rendered))))
+                                 (point) 'agent-shell-markdown-list-rendered))
+                           (not (agent-shell-markdown--rendered-list-marker-p
+                                 (match-beginning 2) (match-end 2)))))
                     ;; A blockquote line or header whose newline never
                     ;; arrived.  A rendered header has lost its `#'s.
                     (save-excursion
@@ -817,6 +850,7 @@ Each element can be:
                                               default-session-mode-id
                                               default-config-options
                                               session-meta
+                                              system-prompt
                                               mcp-servers
                                               notification-adapter
                                               notification-handler
@@ -850,6 +884,8 @@ Keyword arguments:
 - SESSION-META: Optional alist of agent-specific metadata sent as `_meta'
   with session-creating requests (`session/new', `session/load',
   `session/resume', and `session/fork').
+- SYSTEM-PROMPT: Optional string appended to the agent's default system
+  prompt, taking precedence over the global `agent-shell-system-prompt'.
 - MCP-SERVERS: Optional list of MCP servers for this agent, taking
   precedence over the global `agent-shell-mcp-servers'.  Same shape as
   that variable.
@@ -875,6 +911,7 @@ Returns an alist with all specified values."
     (:default-session-mode-id . ,default-session-mode-id)       ;; function
     (:default-config-options . ,default-config-options)         ;; function
     (:session-meta . ,session-meta)
+    (:system-prompt . ,system-prompt)
     (:mcp-servers . ,mcp-servers)
     (:notification-adapter . ,notification-adapter)            ;; function
     (:notification-handler . ,notification-handler)            ;; function
@@ -900,6 +937,7 @@ example filtering them.  See `agent-shell-agent-configs'."
         #'agent-shell-openai-make-codex-config
         #'agent-shell-cursor-make-agent-config
         #'agent-shell-deepseek-make-agent-config
+        #'agent-shell-devin-make-agent-config
         #'agent-shell-droid-make-agent-config
         #'agent-shell-github-make-copilot-config
         #'agent-shell-google-make-gemini-config
@@ -992,6 +1030,7 @@ behavior explicitly."
                  (const :tag "Copilot" copilot)
                  (const :tag "Cursor" cursor)
                  (const :tag "DeepSeek" deepseek)
+                 (const :tag "Devin" devin)
                  (const :tag "Droid" droid)
                  (const :tag "Gemini CLI" gemini-cli)
                  (const :tag "Goose" goose)
@@ -1044,6 +1083,22 @@ context is shown rather than nothing."
                  (const :tag "Full replay" full))
   :group 'agent-shell)
 
+(defcustom agent-shell-session-fork-restore-history nil
+  "Whether to restore history when forking a session.
+
+When non-nil, load the forked session via `session/load' so its
+history is shown as `agent-shell-session-restore-verbosity'
+dictates.  Only applies when that verbosity results in
+`session/load'.
+
+When nil, forking sends `session/fork' alone and the new shell
+starts without history.
+
+Requires agents to support loading a session right after forking
+it (e.g. claude-agent-acp 0.90.0 or newer)."
+  :type 'boolean
+  :group 'agent-shell)
+
 (defvar agent-shell-session-restore-strategy nil
   "Obsolete.  Use `agent-shell-session-restore-verbosity' instead.
 
@@ -1060,12 +1115,13 @@ value and signals a migration error.")
 
 `new-deferred' was removed in `agent-shell' 0.54.  Use `new' for a fresh
 session without prompting, or `prompt' to choose."
-  (unless (memq value '(new latest prompt))
+  (unless (or (memq value '(new latest prompt))
+              (functionp value))
     (user-error
      (concat
       "agent-shell-session-strategy value `%s' is no longer supported.\n"
       "Use `new' for a fresh session, `latest' to load the most recent,\n"
-      "or `prompt' to choose.")
+      "`prompt' to choose, or a function to decide.")
      value)))
 
 (defcustom agent-shell-session-strategy 'prompt
@@ -1075,10 +1131,33 @@ Available values:
 
   `new': Always start a new session.
   `latest': Always load/resume the latest session.
-  `prompt': Always prompt to choose a session (or start a new one)."
+  `prompt': Always prompt to choose a session (or start a new one).
+
+A function: Called with a context alist holding:
+
+  `:sessions': Resumable sessions, most recent first, each an alist
+  with `sessionId', `title', etc.
+
+The function must return one of:
+
+  `new', `latest' or `prompt': Behave as that value would.
+  (session-id . ID): Load/resume session ID, which need not be listed.
+
+Any other return value signals an error.
+
+For example, to resume the most recent session matching your own
+`my-preferred-session-p', or fall back to the latest one:
+
+  (setq agent-shell-session-strategy
+        (lambda (context)
+          (if-let* ((session (seq-find #\\='my-preferred-session-p
+                                       (map-elt context :sessions))))
+              (cons \\='session-id (map-elt session \\='sessionId))
+            \\='latest)))"
   :type '(choice (const :tag "Always start new session" new)
                  (const :tag "Load latest session" latest)
-                 (const :tag "Prompt for session" prompt))
+                 (const :tag "Prompt for session" prompt)
+                 (function :tag "Decide via function"))
   :set (lambda (sym value)
          (agent-shell--validate-session-strategy value)
          (set-default sym value))
@@ -1260,6 +1339,19 @@ configured to merely preselect (see `agent-shell-preferred-agent-config')."
   (pcase (agent-shell--preferred-config-and-mode)
     (`(,config . nil) config)))
 
+(defcustom agent-shell-system-prompt nil
+  "Instructions appended to the agent's default system prompt.
+
+Sent when a session is created, loaded, resumed or forked, to agents
+advertising the `systemPrompt' session capability.  For example:
+
+  (setq agent-shell-system-prompt \"Keep answers short.\")
+
+An agent config's `:system-prompt' takes precedence over this value."
+  :type '(choice (const :tag "None" nil)
+                 string)
+  :group 'agent-shell)
+
 (defcustom agent-shell-mcp-servers nil
   "List of MCP servers to initialize when creating a new session.
 
@@ -1376,6 +1468,7 @@ OUTGOING-REQUEST-DECORATOR (passed through to `acp-make-client')."
         (cons :supports-session-load nil)
         (cons :supports-session-resume nil)
         (cons :supports-session-fork nil)
+        (cons :supports-system-prompt nil)
         (cons :supports-steering nil)
         (cons :resume-session-id nil)
         (cons :fork-session-id nil)
@@ -1470,9 +1563,14 @@ With \\[universal-argument] prefix ARG, submit through
 `agent-shell-busy-submit-override-function' instead, which steers by
 default.  \\[agent-shell-submit-override] is bound to the same thing.
 
+With ARG at an empty prompt mid-turn, call
+`agent-shell-busy-submit-reroute-function' instead, which by default
+offers to steer the most recently queued prompt.
+
 This owns the `agent-shell-submit' name because shell-maker's
 per-start aliasing is disabled (see the `:alias-commands nil' call in
 `agent-shell--start')."
+  (declare (modes agent-shell-mode))
   (interactive "P")
   (unless (derived-mode-p 'agent-shell-mode)
     (user-error "Not in an agent shell"))
@@ -1480,9 +1578,12 @@ per-start aliasing is disabled (see the `:alias-commands nil' call in
               (eq agent-shell-session-strategy 'new-deferred))
     (user-error "Starting agent, please wait"))
   (if (shell-maker-busy)
-      (when-let* ((prompt (agent-shell--prompt-input)))
-        (agent-shell--busy-submit :prompt prompt :override arg)
-        (agent-shell--clear-prompt-input))
+      (if-let* ((prompt (agent-shell--prompt-input)))
+          (progn
+            (agent-shell--busy-submit :prompt prompt :override arg)
+            (agent-shell--clear-prompt-input))
+        (when (and arg agent-shell-busy-submit-reroute-function)
+          (funcall agent-shell-busy-submit-reroute-function)))
     (shell-maker-submit)))
 
 (defun agent-shell-submit-override ()
@@ -1493,7 +1594,11 @@ Submits through `agent-shell-busy-submit-override-function' rather than
 steering is not the default is one keystroke away.
 
 Only differs from \\[agent-shell-submit] while the agent is working:
-with no turn to queue behind or steer into, both simply submit."
+with no turn to queue behind or steer into, both simply submit.
+
+At an empty prompt mid-turn, calls
+`agent-shell-busy-submit-reroute-function' instead, so a prompt queued
+by mistake can still be sent another way (steered by default)."
   (declare (modes agent-shell-mode))
   (interactive)
   (agent-shell-submit '(4)))
@@ -1555,6 +1660,7 @@ handles viewport mode detection, existing shell reuse, and project context."
     (error ":new-shell and :switch-to-shell are mutually exclusive"))
   (if agent-shell-prefer-viewport-interaction
       (if (and (not new-shell)
+               (not project-current-directory-override)
                (or (derived-mode-p 'agent-shell-viewport-view-mode)
                    (derived-mode-p 'agent-shell-viewport-edit-mode)))
           (agent-shell-toggle)
@@ -1595,7 +1701,10 @@ handles viewport mode detection, existing shell reuse, and project context."
                   (text (agent-shell--context :shell-buffer shell-buffer)))
              (agent-shell--display-and-insert-context shell-buffer text)))
           (t
-           (if (derived-mode-p 'agent-shell-mode)
+           (if (and (derived-mode-p 'agent-shell-mode)
+                    ;; A project chosen with `project-switch-project'
+                    ;; outranks the shell it was chosen from.
+                    (not project-current-directory-override))
                (let* ((shell-buffer (agent-shell--shell-buffer :no-create t))
                       (text (agent-shell--context :shell-buffer shell-buffer)))
                  (agent-shell-toggle)
@@ -1929,6 +2038,7 @@ listed first and offered as the default selection."
                                '(metadata
                                  (category . agent-shell-config)
                                  (display-sort-function . identity)
+                                 (cycle-sort-function . identity)
                                  (affixation-function
                                   . agent-shell--icon-affixation))
                              (complete-with-action action (mapcar #'car choices)
@@ -2124,6 +2234,7 @@ buffers are available or nothing was selected."
                        (if (eq action 'metadata)
                            '(metadata
                              (display-sort-function . identity)
+                             (cycle-sort-function . identity)
                              (affixation-function
                               . agent-shell--icon-affixation))
                          (complete-with-action action (mapcar #'car choices)
@@ -2496,6 +2607,7 @@ Structure the shell draws as chrome becomes headings: a turn opens
 underneath.  See `agent-shell--buffer-markdown-substring'.
 
 Interactively, operates on the active region."
+  (declare (modes agent-shell-mode))
   (interactive "r")
   (kill-new (agent-shell--buffer-markdown-substring beg end))
   (setq deactivate-mark t)
@@ -2507,6 +2619,8 @@ Interactively, operates on the active region."
 Rendered links show only their title; this recovers the target URL
 from the `agent-shell-markdown-url' text property the renderer leaves
 behind.  Signals a `user-error' when point is not on a link."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (if-let* ((url (agent-shell-markdown-link-url-at-point pos)))
       (progn
@@ -2519,6 +2633,8 @@ behind.  Signals a `user-error' when point is not on a link."
 
 Copies the code without its fences or language label.  Signals a
 `user-error' when point is not on a rendered code block body."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (if-let* ((body (agent-shell-markdown-source-block-at-point pos)))
       (progn
@@ -3180,20 +3296,20 @@ lowercase; the assembled summary capitalizes its first word.  See URL
     (:singular . "tool call") (:plural . "tool calls"))
   "Phrasing for kinds absent from `agent-shell--tool-call-kind-phrases'.")
 
-(cl-defun agent-shell--tool-call-kind-phrase (&key kind count pending)
+(cl-defun agent-shell--tool-call-kind-phrase (&key kind count unfinished)
   "Return a lowercase phrase for KIND repeated COUNT times.
-When PENDING is non-nil the present-tense verb is used, so a not-yet-run
-action reads \"run a command\" rather than \"ran a command\".  Callers
-capitalize as needed.
+When UNFINISHED is non-nil the present-tense verb is used, so an
+action still under way reads \"run a command\" rather than \"ran a
+command\".  Callers capitalize as needed.
 
   (agent-shell--tool-call-kind-phrase :kind \"execute\" :count 2)
   ;; => \"ran 2 commands\"
-  (agent-shell--tool-call-kind-phrase :kind \"execute\" :count 1 :pending t)
+  (agent-shell--tool-call-kind-phrase :kind \"execute\" :count 1 :unfinished t)
   ;; => \"run a command\""
   (let ((phrase (or (assoc-default kind agent-shell--tool-call-kind-phrases)
                     agent-shell--tool-call-kind-phrase-default)))
     (format "%s %s %s"
-            (map-elt phrase (if pending :present :past))
+            (map-elt phrase (if unfinished :present :past))
             (if (= count 1) "a" (number-to-string count))
             (map-elt phrase (if (= count 1) :singular :plural)))))
 
@@ -3256,12 +3372,12 @@ Thoughts are not counted."
           (seq-map
            (lambda (kind)
              (let* ((of-kind (seq-filter (lambda (member)
-                                          (equal (funcall member-kind member) kind))
-                                        tool-members))
-                    (pending (seq-some (lambda (member)
-                                         (member (map-elt (cdr member) :status)
-                                                 '("pending" "in_progress")))
-                                       of-kind))
+                                           (equal (funcall member-kind member) kind))
+                                         tool-members))
+                    (unfinished (seq-some (lambda (member)
+                                            (member (map-elt (cdr member) :status)
+                                                    '("pending" "in_progress")))
+                                          of-kind))
                     (paths (when (member kind '("read" "edit" "delete"))
                              (seq-map (lambda (member)
                                         (agent-shell--tool-call-file-paths (cdr member)))
@@ -3271,7 +3387,7 @@ Thoughts are not counted."
                 :count (if (and paths (not (memq nil paths)))
                            (length (seq-uniq (apply #'append paths)))
                          (length of-kind))
-                :pending pending)))
+                :unfinished unfinished)))
            (seq-uniq (seq-map member-kind tool-members))))
          (summary (string-join (if thought (cons "thought" tool-phrases) tool-phrases)
                                ", ")))
@@ -3585,16 +3701,38 @@ Clears STATE's `:expanded-activity-group'."
                 :above-last-prompt (not (agent-shell--active-requests-p state)))))
            (map-put! state :last-entry-type "tool_call"))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "agent_thought_chunk")
-           (let ((new-thought-p (not (equal (map-elt state :last-entry-type)
-                                            "agent_thought_chunk")))
-                 (content (agent-shell--content-block-to-markdown
-                           (map-nested-elt acp-notification '(params update content))))
-                 ;; Share the tool-call run counter so a thought lands in
-                 ;; the same activity group as the surrounding tool calls.
-                 ;; Read before `:last-entry-type' is advanced below;
-                 ;; stable across a thought's streamed chunks since
-                 ;; "agent_thought_chunk" keeps the run open.
-                 (group-id (agent-shell--activity-group-current-id state)))
+           (let* ((new-thought-p (not (equal (map-elt state :last-entry-type)
+                                             "agent_thought_chunk")))
+                  (content (agent-shell--content-block-to-markdown
+                            (map-nested-elt acp-notification '(params update content))))
+                  ;; Base face for the body.  The markdown styling rendered on
+                  ;; top layers its own faces ahead of it, so bold, links and
+                  ;; code spans in a thought keep their faces.  Set on both
+                  ;; properties for the reason
+                  ;; `agent-shell-markdown--mirror-face-to-font-lock-face'
+                  ;; gives: fontification clears a plain `face' (it covers a
+                  ;; collapsed body long before the renderer, and its mirror,
+                  ;; ever sees it), while `font-lock-face' only renders while
+                  ;; `font-lock-mode' is on.
+                  (body (agent-shell--add-text-properties
+                         content
+                         'face 'agent-shell-thought-body
+                         'font-lock-face 'agent-shell-thought-body))
+                  ;; Out of turn, key under a dedicated namespace so the
+                  ;; thought forms its own fragment rather than coalescing
+                  ;; into the previous turn's final thought (same request-count
+                  ;; and group-count).  ACP's ContentChunk.messageId is the
+                  ;; spec's intended discriminator here, but it is optional and
+                  ;; only populated by newer agents, so we group by turn
+                  ;; boundary instead.
+                  (namespace-id (unless (agent-shell--active-requests-p state)
+                                  "out-of-turn"))
+                  ;; Share the tool-call run counter so a thought lands in
+                  ;; the same activity group as the surrounding tool calls.
+                  ;; Read before `:last-entry-type' is advanced below;
+                  ;; stable across a thought's streamed chunks since
+                  ;; "agent_thought_chunk" keeps the run open.
+                  (group-id (agent-shell--activity-group-current-id state)))
              (when new-thought-p
                (map-put! state :chunked-group-count (1+ (map-elt state :chunked-group-count)))
                (agent-shell--append-transcript
@@ -3603,57 +3741,48 @@ Clears STATE's `:expanded-activity-group'."
              (agent-shell--append-transcript
               :text (agent-shell--indent-markdown-headers content)
               :file-path agent-shell--transcript-file)
-             (agent-shell--update-fragment
-              :state state
-              ;; Out of turn, key under a dedicated namespace so the
-              ;; thought forms its own fragment rather than coalescing
-              ;; into the previous turn's final thought (same request-count
-              ;; and group-count).  ACP's ContentChunk.messageId is the
-              ;; spec's intended discriminator here, but it is optional and
-              ;; only populated by newer agents, so we group by turn
-              ;; boundary instead.
-              :namespace-id (unless (agent-shell--active-requests-p state) "out-of-turn")
-              :block-id (format "%s-agent_thought_chunk"
-                                (map-elt state :chunked-group-count))
-              :label-left  (concat
-                            (when-let* ((icon (agent-shell--thought-process-icon)))
-                              (concat icon " "))
-                            (propertize "Thinking" 'font-lock-face 'agent-shell-section-heading))
-              ;; Base face for the body.  The markdown styling rendered on
-              ;; top layers its own faces ahead of it, so bold, links and
-              ;; code spans in a thought keep their faces.  Set on both
-              ;; properties for the reason
-              ;; `agent-shell-markdown--mirror-face-to-font-lock-face'
-              ;; gives: fontification clears a plain `face' (it covers a
-              ;; collapsed body long before the renderer, and its mirror,
-              ;; ever sees it), while `font-lock-face' only renders while
-              ;; `font-lock-mode' is on.
-              :body (agent-shell--add-text-properties
-                     content
-                     'face 'agent-shell-thought-body
-                     'font-lock-face 'agent-shell-thought-body)
-              :append (equal (map-elt state :last-entry-type)
-                             "agent_thought_chunk")
-              :expanded agent-shell-thought-process-expand-by-default
-              :group-id group-id
-              :group-label agent-shell--activity-group-label
-              :group-expanded (agent-shell--activity-group-initial-expanded-p)
-              :render-body-images t
-              :above-last-prompt (not (agent-shell--active-requests-p state)))
-             ;; Count this thought and relabel the header so a thought-only
-             ;; group reads "Thinking"/"Thought" instead of the neutral
-             ;; placeholder, and a mixed group can mention it.  Both run once
-             ;; per thought run, not per streamed chunk: the header label
-             ;; depends only on the thought count (advanced here on
-             ;; `new-thought-p') and the group's tool statuses (unchanged
-             ;; while a pure thought run streams), so relabeling on every
-             ;; chunk repeats an identical update and its buffer scan.
-             (when new-thought-p
-               (agent-shell--count-group-thought state group-id)
-               (agent-shell--refresh-activity-group-header state group-id)
-               (agent-shell--sync-activity-group-fold
-                :state state :group-id group-id
-                :namespace-id (unless (agent-shell--active-requests-p state) "out-of-turn"))))
+             ;; Only a thought's first chunk renders synchronously, creating
+             ;; the block with its labels and group.  The rest only append to
+             ;; its body, so they go through the same batching as message
+             ;; chunks rather than re-rendering on every chunk.
+             (if new-thought-p
+                 (progn
+                   (agent-shell--update-fragment
+                    :state state
+                    :namespace-id namespace-id
+                    :block-id (format "%s-agent_thought_chunk"
+                                      (map-elt state :chunked-group-count))
+                    :label-left  (concat
+                                  (when-let* ((icon (agent-shell--thought-process-icon)))
+                                    (concat icon " "))
+                                  (propertize "Thinking" 'font-lock-face 'agent-shell-section-heading))
+                    :body body
+                    :expanded agent-shell-thought-process-expand-by-default
+                    :group-id group-id
+                    :group-label agent-shell--activity-group-label
+                    :group-expanded (agent-shell--activity-group-initial-expanded-p)
+                    :render-body-images t
+                    :above-last-prompt (not (agent-shell--active-requests-p state)))
+                   ;; Count this thought and relabel the header so a
+                   ;; thought-only group reads "Thinking"/"Thought" instead of
+                   ;; the neutral placeholder, and a mixed group can mention
+                   ;; it.  Both run once per thought run, not per streamed
+                   ;; chunk: the header label depends only on the thought
+                   ;; count (advanced here on `new-thought-p') and the group's
+                   ;; tool statuses (unchanged while a pure thought run
+                   ;; streams), so relabeling on every chunk repeats an
+                   ;; identical update and its buffer scan.
+                   (agent-shell--count-group-thought state group-id)
+                   (agent-shell--refresh-activity-group-header state group-id)
+                   (agent-shell--sync-activity-group-fold
+                    :state state :group-id group-id :namespace-id namespace-id))
+               (agent-shell--update-streamed-fragment
+                :state state
+                :namespace-id namespace-id
+                :block-id (format "%s-agent_thought_chunk"
+                                  (map-elt state :chunked-group-count))
+                :body body
+                :above-last-prompt (not (agent-shell--active-requests-p state)))))
            (map-put! state :last-entry-type "agent_thought_chunk"))
           ((equal (map-nested-elt acp-notification '(params update sessionUpdate)) "user_message_chunk")
            ;; A user_message_chunk replays a user submission.  Render it
@@ -4361,7 +4490,8 @@ see https://github.com/xenodium/agent-shell/issues/217, while goose sends
 before/after/path; see https://github.com/xenodium/agent-shell/issues/569).
 
 Returns a list of alists with oldText/newText/path keys, normalizing
-rawInput variants to that shape."
+rawInput variants to that shape.  Items parsed from a unified diff also
+carry a line key with their hunk's starting line."
   (let ((content (map-elt acp-tool-call 'content))
         (raw-input (map-elt acp-tool-call 'rawInput)))
     (cond
@@ -4383,14 +4513,18 @@ rawInput variants to that shape."
       (list `((oldText . ,(or (map-elt raw-input 'old_str) ""))
               (newText . ,(map-elt raw-input 'new_str))
               (path . ,(map-elt raw-input 'path)))))
-     ;; Attempt diff from rawInput (eg. Copilot).
+     ;; Attempt diff from rawInput (eg. Copilot).  One item per hunk,
+     ;; so distant hunks aren't rendered as adjacent.  See
+     ;; https://github.com/xenodium/agent-shell/issues/931
      ((and raw-input (map-elt raw-input 'diff))
-      (let ((parsed (agent-shell--parse-unified-diff
-                     (map-elt raw-input 'diff))))
-        (list `((oldText . ,(car parsed))
-                (newText . ,(cdr parsed))
-                (path . ,(or (map-elt raw-input 'fileName)
-                             (map-elt raw-input 'path)))))))
+      (mapcar (lambda (hunk)
+                `((oldText . ,(map-elt hunk :old))
+                  (newText . ,(map-elt hunk :new))
+                  (path . ,(or (map-elt raw-input 'fileName)
+                               (map-elt raw-input 'path)))
+                  (line . ,(map-elt hunk :line))))
+              (agent-shell--parse-unified-diff
+               (map-elt raw-input 'diff))))
      ;; Attempt diff from rawInput (eg. goose).
      ((and raw-input (map-elt raw-input 'before))
       (list `((oldText . ,(or (map-elt raw-input 'before) ""))
@@ -4401,11 +4535,12 @@ rawInput variants to that shape."
   "Convert a single ACP-DIFF-ITEM to a diff info alist.
 
 ACP-DIFF-ITEM is an alist with oldText/newText/path keys, as produced by
-`agent-shell--diff-items'.
+`agent-shell--diff-items'.  Its optional line key (a hunk's starting
+line) is carried as a hint for locating the change.
 
-LOCATIONS is the ACP tool call `locations' array.  When an entry's path
-matches the diff, its line is carried as a hint for locating the change.
-It is optional (and often absent), but authoritative when present.
+LOCATIONS is the ACP tool call `locations' array.  When ACP-DIFF-ITEM has
+no line and an entry's path matches the diff, the entry's line is
+carried as the hint instead.  It is optional (and often absent).
 
 Returns an alist of the form:
 
@@ -4414,7 +4549,7 @@ Returns an alist of the form:
    (:file . file-path)
    (:line . hint-line))
 
-The :line entry is omitted when no matching location line is available.
+The :line entry is omitted when no line is available.
 Returns nil when the item has no newText or path."
   (when-let* ((new-text (map-elt acp-diff-item 'newText))
               (file-path (map-elt acp-diff-item 'path)))
@@ -4424,30 +4559,51 @@ Returns nil when the item has no newText or path."
      (list (cons :old (or (map-elt acp-diff-item 'oldText) ""))
            (cons :new new-text)
            (cons :file file-path))
-     (when-let* ((location (seq-find (lambda (location)
-                                       (equal (map-elt location 'path) file-path))
-                                     locations))
-                 (line (map-elt location 'line)))
+     (when-let* ((line (or (map-elt acp-diff-item 'line)
+                           (map-elt (seq-find (lambda (location)
+                                                (equal (map-elt location 'path) file-path))
+                                              locations)
+                                    'line))))
        (list (cons :line line))))))
 
 ;; Based on https://github.com/editor-code-assistant/eca-emacs/blob/298849d1aae3241bf8828b6558c6deb45d75a3c8/eca-diff.el#L22
 (defun agent-shell--parse-unified-diff (diff-string)
-  "Parse unified DIFF-STRING into old and new text.
-Returns a cons cell (OLD-TEXT . NEW-TEXT)."
-  (let (old-lines new-lines in-hunk)
-    (dolist (line (split-string diff-string "\n"))
+  "Return the hunks in unified DIFF-STRING as a list of alists.
+
+Hunks are kept separate so that changes far apart in the file are not
+rendered as adjacent.  For example:
+
+  @@ -29,2 +29,1 @@
+   a
+  -b
+  @@ -179,2 +178,2 @@
+   c
+  +d
+
+returns:
+
+  (((:old . \"a\\nb\\n\") (:new . \"a\\n\") (:line . 29))
+   ((:old . \"c\\n\") (:new . \"c\\nd\\n\") (:line . 179)))
+
+where :line is the hunk's starting line in the old file."
+  (let (hunks)
+    (dolist (diff-line (split-string diff-string "\n"))
       (cond
-       ((string-match "^@@.*@@" line)
-        (setq in-hunk t))
-       ((and in-hunk (string-prefix-p " " line))
-        (push (substring line 1) old-lines)
-        (push (substring line 1) new-lines))
-       ((and in-hunk (string-prefix-p "-" line))
-        (push (substring line 1) old-lines))
-       ((and in-hunk (string-prefix-p "+" line))
-        (push (substring line 1) new-lines))))
-    (cons (string-join (nreverse old-lines) "\n")
-          (string-join (nreverse new-lines) "\n"))))
+       ((string-match "^@@ -\\([0-9]+\\)" diff-line)
+        (push (list (cons :old "")
+                    (cons :new "")
+                    (cons :line (string-to-number (match-string 1 diff-line))))
+              hunks))
+       ((and hunks (string-match "^\\([ +-]\\)\\(.*\\)" diff-line))
+        (let ((prefix (match-string 1 diff-line))
+              (text (concat (match-string 2 diff-line) "\n")))
+          (unless (equal prefix "+")
+            (setf (map-elt (car hunks) :old)
+                  (concat (map-elt (car hunks) :old) text)))
+          (unless (equal prefix "-")
+            (setf (map-elt (car hunks) :new)
+                  (concat (map-elt (car hunks) :new) text)))))))
+    (nreverse hunks)))
 
 (defun agent-shell--format-diff-as-text (diff)
   "Format DIFF info as text suitable for display in tool call body.
@@ -4679,6 +4835,33 @@ DIFFS is a list of diff infos as returned by
   "Remove the elicitation with REQUEST-ID from STATE's :elicitations alist."
   (map-put! state :elicitations
             (map-delete (copy-alist (map-elt state :elicitations)) request-id)))
+
+(cl-defun agent-shell--unfinished-tool-calls (&key tool-calls)
+  "Return TOOL-CALLS whose activity group still has an unfinished member.
+
+A turn can end with tool calls still running (subagents carry on past
+it), and their tool_call_update notifications arrive out of turn.  Keep
+those calls, so an update still finds the title and kind it was rendered
+with, along with their group siblings, so the group header still counts
+every member.  Everything else is no longer needed.
+
+  (agent-shell--unfinished-tool-calls
+   :tool-calls \\='((\"t1\" . ((:group-id . \"g1\") (:status . \"completed\")))
+                 (\"t2\" . ((:group-id . \"g2\") (:status . \"completed\")))
+                 (\"t3\" . ((:group-id . \"g2\") (:status . \"pending\")))))
+  ;; => ((\"t2\" . ((:group-id . \"g2\") (:status . \"completed\")))
+  ;;     (\"t3\" . ((:group-id . \"g2\") (:status . \"pending\"))))"
+  (let ((unfinished (seq-filter (lambda (pair)
+                                  (member (map-elt (cdr pair) :status)
+                                          '("pending" "in_progress")))
+                                tool-calls)))
+    (seq-filter (lambda (pair)
+                  (or (memq pair unfinished)
+                      (when-let* ((group-id (map-elt (cdr pair) :group-id)))
+                        (seq-find (lambda (other)
+                                    (equal (map-elt (cdr other) :group-id) group-id))
+                                  unfinished))))
+                tool-calls)))
 
 (cl-defun agent-shell--make-boxed-message (&key text width)
   "Return TEXT framed in a rounded Unicode box.
@@ -5236,9 +5419,9 @@ own banner, passing along their shell-maker config."
    ;; Align bullets with the welcome text.
    (let ((agent-shell-markdown-list-line-prefix (make-string 7 ?\s)))
      (agent-shell-markdown-convert
-      "- `2026-10-13` [agent-shell 0.87 updates](https://xenodium.com/agent-shell-0-87-updates){tracking-label=\"(new)\"}
-- `2026-09-22` [agent-shell 0.78 updates](https://xenodium.com/agent-shell-0-78-updates)
-- `2026-08-15` [agent-shell 0.73 updates](https://xenodium.com/agent-shell-0-73-updates)"
+      "- `2026-11-19` [agent-shell 0.98 updates](https://xenodium.com/agent-shell-0-98-updates){tracking-label=\"(new)\"}
+- `2026-10-13` [agent-shell 0.87 updates](https://xenodium.com/agent-shell-0-87-updates){tracking-label=\"(new)\"}
+- `2026-09-22` [agent-shell 0.78 updates](https://xenodium.com/agent-shell-0-78-updates)"
       :tracking-file (locate-user-emacs-file "agent-shell/markdown-links.eld")))
    "\n\n"
    "       FUNDING\n\n"
@@ -5295,7 +5478,13 @@ variable (see makunbound)"))
                               :prompt (map-elt config :shell-prompt)
                               :prompt-regexp (map-elt config :shell-prompt-regexp)))
          (agent-shell--shell-maker-config shell-maker-config)
-         (default-directory (let ((cwd (or cwd (agent-shell-cwd))))
+         (default-directory (let ((cwd (or cwd
+                                          ;; A project chosen with
+                                          ;; `project-switch-project' outranks
+                                          ;; the shell it was chosen from.
+                                          (if project-current-directory-override
+                                              (agent-shell--new-shell-cwd)
+                                            (agent-shell-cwd)))))
                               ;; `shell-maker-start-v2' would otherwise quietly
                               ;; fall back to "~/" and use that value forever.
                               (unless (file-directory-p cwd)
@@ -5356,6 +5545,7 @@ variable (see makunbound)"))
       (setq-local filter-buffer-substring-function #'agent-shell--filter-buffer-substring)
       (setq-local beginning-of-defun-function #'agent-shell--beginning-of-block)
       (setq-local end-of-defun-function #'agent-shell--end-of-block)
+      (add-hook 'xref-backend-functions #'agent-shell-markdown-xref-backend nil t)
       (agent-shell--update-header-and-mode-line)
       (add-hook 'kill-buffer-hook #'agent-shell--clean-up nil t)
       (add-hook 'kill-buffer-query-functions
@@ -5450,12 +5640,15 @@ variable (see makunbound)"))
        :event 'turn-complete
        :on-event #'agent-shell--refresh-session-title)
       ;; Subscribe to session selection events (needed regardless of focus).
-      (when (eq agent-shell-session-strategy 'prompt)
+      ;; Function strategies may prompt too.
+      (when (or (eq agent-shell-session-strategy 'prompt)
+                (functionp agent-shell-session-strategy))
         (agent-shell-subscribe-to
          :shell-buffer shell-buffer
          :event 'session-selection-cancelled
          :on-event (lambda (_event)
-                     (kill-buffer shell-buffer)))
+                     (kill-buffer shell-buffer))))
+      (when (eq agent-shell-session-strategy 'prompt)
         (let ((active-message (agent-shell-active-message-show :text "Loading...")))
           (agent-shell-subscribe-to
            :shell-buffer shell-buffer
@@ -5599,8 +5792,25 @@ the reported range down to the newly inserted chars."
   (when-let* ((untagged (text-property-not-all start end 'field 'output)))
     (add-text-properties untagged end '(field output))))
 
+(defun agent-shell--text-change-unsafe-p ()
+  "Return non-nil if a timer must not change buffer text right now.
+
+Redisplay binds `inhibit-redisplay' around the Lisp it runs, and
+`with-silent-modifications' binds `inhibit-modification-hooks'.  A
+fontification function that calls `sit-for' (as emojify does) runs due
+timers in there, and text inserted from them leaves the display iterator
+on stale positions, aborting Emacs (issue #953).
+
+For example, returns t when called from a timer that emojify's
+`sit-for' ran during fontification, and nil from an ordinary timer."
+  (or inhibit-redisplay inhibit-modification-hooks))
+
 (defun agent-shell--arm-stream-render-timer (state)
-  "Schedule STATE's pending batch without postponing an existing timer."
+  "Schedule STATE's pending batch without postponing an existing timer.
+
+When the timer fires mid-redisplay (see
+`agent-shell--text-change-unsafe-p'), the batch stays pending and the
+timer is rearmed."
   (unless (map-elt state :stream-render-timer)
     (let ((client (map-elt state :client))
           (generation (gensym "stream-render")))
@@ -5614,10 +5824,12 @@ the reported range down to the newly inserted chars."
                                (when (and (eq generation (map-elt state :stream-render-generation))
                                           (eq client (map-elt state :client)))
                                  (map-put! state :stream-render-timer nil)
-                                 (when-let* ((buffer (map-elt state :buffer))
-                                             ((buffer-live-p buffer)))
-                                   (with-current-buffer buffer
-                                     (agent-shell--flush-stream-render state))))))))))
+                                 (if (agent-shell--text-change-unsafe-p)
+                                     (agent-shell--arm-stream-render-timer state)
+                                   (when-let* ((buffer (map-elt state :buffer))
+                                               ((buffer-live-p buffer)))
+                                     (with-current-buffer buffer
+                                       (agent-shell--flush-stream-render state)))))))))))
 
 (defun agent-shell--cancel-stream-render-timer (state)
   "Cancel STATE's pending stream render timer, if any."
@@ -5753,9 +5965,11 @@ with GROUP-EXPANDED as the group's initial fold state."
               ((with-current-buffer viewport-buffer
                  (derived-mode-p 'agent-shell-viewport-view-mode))))
     (with-current-buffer viewport-buffer
-      (let ((buffer-undo-list t)
-            (inhibit-read-only t)
-            (auto-scroll (shell-maker--should-auto-scroll-p)))
+      (let* ((buffer-undo-list t)
+             (inhibit-read-only t)
+             (auto-scroll (shell-maker--should-auto-scroll-p))
+             (window (get-buffer-window (current-buffer)))
+             (saved-window-start (and window (window-start window))))
         (when-let* ((range (agent-shell-ui-update-fragment
                             (agent-shell-ui-make-fragment-model
                              :namespace-id (or namespace-id
@@ -5803,7 +6017,13 @@ with GROUP-EXPANDED as the group's initial fold state."
                                               :external-renderers nil
                                               :complete t))))
           (when auto-scroll
-            (goto-char (point-max)))))))
+            (goto-char (point-max))))
+        ;; Rerendering displaces the window's start marker, so restore it
+        ;; for a reader scrolled back.  While following, output growing
+        ;; above it legitimately moves it, and restoring would make the
+        ;; window jump (see #964).
+        (when (and window (not auto-scroll))
+          (set-window-start window saved-window-start t)))))
   (with-current-buffer (map-elt state :buffer)
     (unless (and (derived-mode-p 'agent-shell-mode)
                  (equal (current-buffer)
@@ -5812,18 +6032,24 @@ with GROUP-EXPANDED as the group's initial fold state."
     (let* ((buffer-undo-list t)
            (window (get-buffer-window (current-buffer)))
            (auto-scroll (eobp))
-           ;; Use a marker to ensure point restoration
-           ;; lands point after the inserted text.
-           (saved-point (copy-marker (point)))
-           (saved-mark (mark t))
-           (saved-mark-active mark-active)
-           (saved-window-start (and window (window-start window)))
+           ;; Unlike `auto-scroll', also nil when the user scrolled the
+           ;; window back while leaving point at the end.
+           (follow-output (shell-maker--should-auto-scroll-p))
            ;; Land the content above the active prompt.  Falls back to the
            ;; normal in-line path when no live prompt sits at the buffer
            ;; end, which only happens with the persistent prompt off: with
            ;; it on, `agent-shell--live-prompt-start' signals instead.
            (late-prompt-start (and above-last-prompt
-                                   (agent-shell--live-prompt-start))))
+                                   (agent-shell--live-prompt-start)))
+           (saved-point (agent-shell--position-for-restore
+                         :position (point)
+                         :prompt-start late-prompt-start))
+           (saved-mark (and (mark t)
+                            (agent-shell--position-for-restore
+                             :position (mark t)
+                             :prompt-start late-prompt-start)))
+           (saved-mark-active mark-active)
+           (saved-window-start (and window (window-start window))))
       (agent-shell--with-buffer-narrowed-to late-prompt-start
         (shell-maker-with-auto-scroll-edit
          (when-let* ((range (agent-shell-ui-update-fragment
@@ -5903,10 +6129,15 @@ with GROUP-EXPANDED as the group's initial fold state."
         (goto-char saved-point)
         (when saved-mark
           (set-marker (mark-marker) saved-mark))
-        (setq mark-active saved-mark-active)
-        (when window
-          (set-window-start window saved-window-start t)))
-      (set-marker saved-point nil))
+        (setq mark-active saved-mark-active))
+      ;; Same as the viewport above: restore for a reader scrolled
+      ;; back, never while following (see #964).
+      (when (and window (not follow-output))
+        (set-window-start window saved-window-start t))
+      (when (markerp saved-point)
+        (set-marker saved-point nil))
+      (when (markerp saved-mark)
+        (set-marker saved-mark nil)))
     ;; Rendering above the prompt pushed any unsubmitted input down, so the
     ;; undo entries recorded for it now point at the shifted-down text.
     ;; Runs outside the `buffer-undo-list' binding above, which would
@@ -5985,9 +6216,10 @@ which mid-turn is past whatever the user is typing."
   "Go to next item.
 
 Could be a prompt, an expandable item, a displayed image, a rendered
-link, a source block, or a rendered markdown table.  A table is entered
-at its first cell, then walked one cell (and one link inside a cell) at
-a time, moving on to the item after it once past its last one.
+link, a source block, a blockquote, or a rendered markdown table.  A
+table is entered at its first cell, then walked one cell (and one link
+inside a cell) at a time, moving on to the item after it once past its
+last one.
 
 With prefix LEAVE-TABLE, carry on from the end of the table point is
 in, landing on the item after it rather than on its next cell.  A wide
@@ -6012,8 +6244,8 @@ insert the character instead."
     ;; when there's a prefix: its own cells and the links in them are
     ;; behind the search from there, so it lands past the table.
     (when-let* ((leave-table)
-                (table (agent-shell-markdown-table--region-at-point)))
-      (goto-char (cdr table)))
+                (table (agent-shell-markdown-table-at (point))))
+      (goto-char (map-elt table :end)))
     (let* ((current-pos (point))
            (prompt-pos (save-mark-and-excursion
                          (when (comint-next-prompt 1)
@@ -6030,6 +6262,8 @@ insert the character instead."
                        (agent-shell-markdown--next-visible-link)))
            (source-block-pos (save-mark-and-excursion
                                (agent-shell-markdown--next-visible-source-block)))
+           (blockquote-pos (save-mark-and-excursion
+                            (agent-shell-markdown--next-visible-blockquote)))
            (table-pos (save-mark-and-excursion
                         (agent-shell-markdown--search-visible
                          :property 'agent-shell-markdown-table-cell-start)))
@@ -6045,6 +6279,7 @@ insert the character instead."
                                                            image-pos
                                                            link-pos
                                                            source-block-pos
+                                                           blockquote-pos
                                                            table-pos)))))
            (next-pos (when positions
                        (seq-min positions))))
@@ -6058,9 +6293,9 @@ insert the character instead."
   "Go to previous item.
 
 Could be a prompt, an expandable item, a displayed image, a rendered
-link, a source block, or a rendered markdown table.  A table above is
-entered at its first cell, so navigating again from there leaves it for
-the item above it.
+link, a source block, a blockquote, or a rendered markdown table.  A
+table above is entered at its first cell, so navigating again from
+there leaves it for the item above it.
 
 With prefix LEAVE-TABLE, carry on from the start of the table point is
 in, as `agent-shell-next-item' does from its end.
@@ -6082,8 +6317,8 @@ insert the character instead."
     ;; when there's a prefix, as `agent-shell-next-item' does from its
     ;; end.
     (when-let* ((leave-table)
-                (table (agent-shell-markdown-table--region-at-point)))
-      (goto-char (car table)))
+                (table (agent-shell-markdown-table-at (point))))
+      (goto-char (map-elt table :start)))
     (let* ((current-pos (point))
            (prompt-pos (save-mark-and-excursion
                          (when (comint-next-prompt (- 1))
@@ -6101,6 +6336,8 @@ insert the character instead."
            (source-block-pos
             (save-mark-and-excursion
               (agent-shell-markdown--previous-visible-source-block)))
+           (blockquote-pos (save-mark-and-excursion
+                            (agent-shell-markdown--previous-visible-blockquote)))
            (table-pos (save-mark-and-excursion
                         (agent-shell-markdown--search-visible
                          :property 'agent-shell-markdown-table-cell-start
@@ -6117,6 +6354,7 @@ insert the character instead."
                                                            image-pos
                                                            link-pos
                                                            source-block-pos
+                                                           blockquote-pos
                                                            table-pos)))))
            (next-pos (when positions
                        (seq-max positions))))
@@ -6134,6 +6372,8 @@ In a rendered markdown table that's its first cell, whichever cell
 `backward-up-list' is to a list.  Anywhere else it runs
 `backward-up-list' itself, leaving the key its usual meaning while
 composing a prompt."
+  (declare (modes agent-shell-mode
+                  agent-shell-viewport-view-mode))
   (interactive)
   (if-let* ((position (agent-shell-markdown-table--first-cell (point))))
       (goto-char position)
@@ -6145,22 +6385,33 @@ composing a prompt."
 With `:INHERIT-ENV' t, also inherit system environment (as per `setenv')
 With `:LOAD-ENV' PATH-OR-PATHS, load .env files from given path(s).
 
+A value may also be a function taking no arguments.  It is called when
+the agent starts rather than now, which suits secrets that aren't
+available yet (for example, a password store still locked at init).
+Such a value is kept as a (NAME . FUNCTION) element until
+`agent-shell--resolve-environment-variables' calls it.
+
 For example:
 
   (agent-shell-make-environment-variables
     \"PATH\" \"/usr/bin\"
     \"HOME\" \"/home/user\"
+    \"SECRET\" (lambda ()
+                 (auth-source-pick-first-password :host \"example.org\"))
     :load-env \"~/.env\")
 
 Returns:
 
    (\"PATH=/usr/bin\"
-    \"HOME=/home/user\")."
+    \"HOME=/home/user\"
+    (\"SECRET\" . (lambda () ...)))."
   (unless (zerop (mod (length vars) 2))
     (error "`agent-shell-make-environment' must receive complete pairs"))
   (append (mapcan (lambda (pair)
                     (unless (keywordp (car pair))
-                      (list (format "%s=%s" (car pair) (cadr pair)))))
+                      (list (if (functionp (cadr pair))
+                                (cons (car pair) (cadr pair))
+                              (format "%s=%s" (car pair) (cadr pair))))))
                   (seq-partition vars 2))
           (when load-env
             (let ((paths (if (listp load-env) load-env (list load-env))))
@@ -6180,6 +6431,36 @@ Returns:
                       paths)))
           (when inherit-env
             process-environment)))
+
+(cl-defun agent-shell--resolve-environment-variables (&key environment-variables on-failure)
+  "Return ENVIRONMENT-VARIABLES with deferred values resolved.
+
+Strings are kept as is.  Each (NAME . FUNCTION) element, as made by
+`agent-shell-make-environment-variables', becomes \"NAME=VALUE\" with
+VALUE from calling FUNCTION.  An element whose FUNCTION signals or
+returns nil is omitted, and ON-FAILURE is called with an alist holding
+its :name and the error :message.
+
+For example:
+
+  (agent-shell--resolve-environment-variables
+   :environment-variables (list \"A=1\" (cons \"B\" (lambda () \"2\"))))
+  ;; => (\"A=1\" \"B=2\")"
+  (seq-mapcat (lambda (variable)
+                (if (stringp variable)
+                    (list variable)
+                  (condition-case err
+                      (list (format "%s=%s"
+                                    (car variable)
+                                    (or (funcall (cdr variable))
+                                        (error "Function returned nil"))))
+                    (error
+                     (when on-failure
+                       (funcall on-failure
+                                `((:name . ,(car variable))
+                                  (:message . ,(error-message-string err)))))
+                     nil))))
+              environment-variables))
 
 (defvar-local agent-shell--header-cache nil
   "Cache for graphical headers (no need for regenerating regularly).
@@ -6331,6 +6612,7 @@ defaulting to the frame width."
     (:thought-level-name . ,(agent-shell-get-thought-level-name state))
     (:mode-id . ,(map-nested-elt state '(:session :mode-id)))
     (:mode-name . ,(agent-shell-get-mode-name state))
+    (:more-config-option-count . ,(length (agent-shell--more-config-options state)))
     (:project-name . ,(agent-shell--project-name))
     (:session-id . ,(agent-shell--session-id-indicator))
     (:width . ,(or width (frame-pixel-width)))
@@ -6444,7 +6726,7 @@ For a 21px char height and 16px font, with no key hints:
 HEADER-MODEL is an alist produced by `agent-shell--make-header-model',
 holding every input needed to render, including the menu keys.
 
-Rendering builds the whole propertized header string, including three
+Rendering builds the whole propertized header string, including its
 clickable menu keymaps, so it is expensive relative to a heartbeat tick.
 The result is cached in `agent-shell--header-cache' keyed on the model.
 During busy animation only the frame glyph varies, so ticks cycle through
@@ -6476,7 +6758,7 @@ keeps entries fresh."
                                            'face 'agent-shell-key-binding)
                                " "
                                (map-elt help-hint :description))))
-         (text-header (format " %s%s%s%s%s ➤ %s%s%s%s%s%s"
+         (text-header (format " %s%s%s%s%s%s ➤ %s%s%s%s%s%s"
                               (cond
                                ((and (map-elt header-model :position)
                                      (map-elt header-model :status))
@@ -6528,6 +6810,17 @@ keeps entries fresh."
                                                                          (define-key map [header-line down-mouse-1] #'ignore)
                                                                          (define-key map [header-line mouse-1]
                                                                                      (agent-shell--mode-line-mode-menu))
+                                                                         map)))
+                                "")
+                              (if (> (map-elt header-model :more-config-option-count 0) 0)
+                                  (concat " " (propertize (format "(+%d)" (map-elt header-model :more-config-option-count))
+                                                            'font-lock-face 'shadow
+                                                            'help-echo "Open more session options"
+                                                            'mouse-face 'mode-line-highlight
+                                                            'local-map (let ((map (make-sparse-keymap)))
+                                                                         (define-key map [header-line down-mouse-1] #'ignore)
+                                                                         (define-key map [header-line mouse-1]
+                                                                                     (agent-shell--mode-line-more-menu))
                                                                          map)))
                                 "")
                               (propertize (map-elt header-model :project-name) 'font-lock-face 'agent-shell-session-directory)
@@ -7044,7 +7337,6 @@ FUNCTION."
 
 (defun agent-shell--display-buffer (shell-buffer)
   "Toggle agent SHELL-BUFFER display."
-  (interactive)
   (if (get-buffer-window shell-buffer)
       (select-window (get-buffer-window shell-buffer))
     (select-window (display-buffer shell-buffer agent-shell-display-action))))
@@ -7240,8 +7532,15 @@ recorded in STATE and released by `agent-shell--uninhibit-sleep'."
     ;; Report the failure so the user can set `agent-shell-inhibit-system-sleep'
     ;; to nil to opt out.
     (condition-case err
-        (when-let* ((token (system-sleep-block-sleep "agent-shell (agent busy)" t)))
-          (map-put! state :sleep-token token))
+        (let ((token (system-sleep-block-sleep "agent-shell (agent busy)" t)))
+          (cond
+           ((consp token)
+            (map-put! state :sleep-token token))
+           ;; Some failures (e.g. logind requiring interactive polkit
+           ;; authorization) don't signal.  `system-sleep' warns instead
+           ;; and returns `warn''s t, which isn't a token to release later.
+           (token
+            (message "Sleep inhibit unavailable.  Set `agent-shell-inhibit-system-sleep' to nil to disable."))))
       (error
        (message "Sleep inhibit unavailable (%s).  Set `agent-shell-inhibit-system-sleep' to nil to disable."
                 (error-message-string err))))))
@@ -7321,6 +7620,36 @@ the original EVENT as :idle-event."
 
 ;;; Initialization
 
+(defun agent-shell--resolve-client-environment-variables ()
+  "Resolve the deferred environment variables of the shell's client.
+
+Resolving here, rather than in the client maker, calls each deferred
+value once per agent start.  `agent-shell--start' also calls the client
+maker to validate the agent's executable, and secrets must not be
+looked up (or prompted for) on those calls.
+
+Values that fail to resolve are left out of the agent's environment and
+reported in a warning above the prompt."
+  (when-let* ((client (map-elt (agent-shell--state) :client))
+              ((map-contains-key client :environment-variables)))
+    (let* ((failures nil)
+           (resolved (agent-shell--resolve-environment-variables
+                      :environment-variables (map-elt client :environment-variables)
+                      :on-failure (lambda (failure)
+                                    (push (format "%s: %s"
+                                                  (map-elt failure :name)
+                                                  (map-elt failure :message))
+                                          failures)))))
+      (map-put! client :environment-variables resolved)
+      (when failures
+        (agent-shell--update-bootstrapping-fragment
+         :state (agent-shell--state)
+         :block-id "environment-unresolved"
+         :body (agent-shell--make-boxed-message
+                :text (format "Warning: Could not resolve environment variables (omitted):
+
+%s" (string-join (nreverse failures) "\n"))))))))
+
 (cl-defun agent-shell--initialize-client ()
   "Initialize ACP client."
   (agent-shell--retire-stream-render (agent-shell--state))
@@ -7337,6 +7666,7 @@ the original EVENT as :idle-event."
         (map-put! (agent-shell--state)
                   :client (funcall (map-elt agent-shell--state :client-maker)
                                    (map-elt agent-shell--state :buffer)))
+        (agent-shell--resolve-client-environment-variables)
         (agent-shell--emit-event :event 'init-client)
         t)
     (agent-shell--update-fragment
@@ -7448,7 +7778,16 @@ Must provide ON-INITIATED (lambda ())."
                      (map-put! agent-shell--state :supports-session-fork
                                (and (listp acp-session-capabilities)
                                     (assq 'fork acp-session-capabilities)
+                                    t))
+                     (map-put! agent-shell--state :supports-system-prompt
+                               (and (listp acp-session-capabilities)
+                                    (assq 'systemPrompt acp-session-capabilities)
                                     t)))
+                   (when (and (not (map-elt agent-shell--state :supports-system-prompt))
+                              (or (map-nested-elt agent-shell--state '(:agent-config :system-prompt))
+                                  agent-shell-system-prompt))
+                     (message "%s does not support system prompts, ignoring the configured one"
+                              (map-nested-elt agent-shell--state '(:agent-config :mode-line-name))))
                    ;; Save prompt capabilities from agent, converting to internal symbols
                    (when-let* ((prompt-capabilities
                                 (map-nested-elt acp-response '(agentCapabilities promptCapabilities))))
@@ -8147,6 +8486,7 @@ Falls back to latest session in batch mode (e.g. tests)."
                                (if (eq action 'metadata)
                                    '(metadata
                                      (display-sort-function . identity)
+                                     (cycle-sort-function . identity)
                                      (eager-display . t)
                                      (eager-update . t))
                                  (complete-with-action action session-choices string pred)))
@@ -8294,7 +8634,8 @@ overwrites an existing fragment with equivalent content."
    :request (acp-make-session-new-request
              :cwd (agent-shell--resolve-path (agent-shell-cwd))
              :mcp-servers (agent-shell--mcp-servers)
-             :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta)))
+             :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+             :system-prompt (agent-shell--system-prompt))
    :buffer (current-buffer)
    :on-success (lambda (acp-response)
                  (map-put! agent-shell--state
@@ -8438,6 +8779,27 @@ out.  Returns nil when nothing was buffered."
   (dolist (notification turn)
     (agent-shell--on-notification :state state :acp-notification notification)))
 
+(defun agent-shell--session-turns-keep (turns update-types)
+  "Return TURNS' notifications whose `sessionUpdate' is in UPDATE-TYPES.
+
+Notifications come back as one list, in arrival order.  For TURNS
+holding notifications of these `sessionUpdate' kinds (each NAME below
+stands for the full notification):
+
+  ((user_message_chunk available_commands_update)
+   (agent_message_chunk usage_update))
+
+and UPDATE-TYPES \='(\"available_commands_update\" \"usage_update\"),
+returns:
+
+  (available_commands_update usage_update)"
+  (seq-filter (lambda (notification)
+                (member (map-nested-elt notification '(params update sessionUpdate))
+                        update-types))
+              ;; Flatten TURNS
+              ;;   ((n1 n2) (n3) (n4 n5)) -> (n1 n2 n3 n4 n5)
+              (apply #'append turns)))
+
 (defun agent-shell--render-pending-restore (state)
   "Replay buffered prompt turns in STATE's pending-restore.
 
@@ -8451,6 +8813,9 @@ Honors `agent-shell-session-restore-verbosity':
           distinct from the first).
 
   `full': replays every buffered turn in chronological order.
+
+Turns `last' and `first-last' leave out still apply their session
+state (commands, mode, config options, usage and title).
 
 Notifications are dispatched through `agent-shell--on-notification'
 so they render as they would during a live turn.  Clears the
@@ -8495,9 +8860,24 @@ pending-restore state once replay completes."
                           :block-id "restore_truncated_history"
                           :body (agent-shell--make-boxed-message
                                  :text "Note: truncated history (last only)")))
+                       ;; Turns left out may still carry session state (say the
+                       ;; slash commands of an `available_commands_update').
+                       ;; Apply only those known state updates, so nothing with
+                       ;; wider side effects runs for a turn left out.
+                       (agent-shell--replay-turn
+                        state (agent-shell--session-turns-keep
+                               (butlast prompt-turns)
+                               '("available_commands_update" "current_mode_update"
+                                 "config_option_update" "usage_update" "session_info_update")))
                        (agent-shell--replay-turn state (car (last prompt-turns))))
                       ('first-last
                        (agent-shell--replay-turn state (car prompt-turns))
+                       ;; As with `last', apply the middle turns' session state.
+                       (agent-shell--replay-turn
+                        state (agent-shell--session-turns-keep
+                               (butlast (cdr prompt-turns))
+                               '("available_commands_update" "current_mode_update"
+                                 "config_option_update" "usage_update" "session_info_update")))
                        (when (> count 2)
                          (agent-shell--update-bootstrapping-fragment
                           :state state
@@ -8585,6 +8965,7 @@ With `agent-shell-session-strategy' set to `prompt':
           (pcase agent-shell-session-strategy
             ('latest "Loading the latest session.")
             ('prompt "Pick another session to load.")
+            ((pred functionp) "Choosing another session.")
             (_ "Starting a new one."))))
 
 (cl-defun agent-shell--initiate-session-resume-by-id (&key session-id session-title shell-buffer on-session-init on-failure)
@@ -8622,12 +9003,14 @@ listing sessions to pick one to load."
                      :session-id session-id
                      :cwd cwd
                      :mcp-servers mcp-servers
-                     :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta)))
+                     :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+                     :system-prompt (agent-shell--system-prompt))
                   (acp-make-session-resume-request
                    :session-id session-id
                    :cwd cwd
                    :mcp-servers mcp-servers
-                   :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta)))))
+                   :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+                   :system-prompt (agent-shell--system-prompt))))
      :buffer (current-buffer)
      :on-success (lambda (acp-load-response)
                    (agent-shell--set-session-from-response
@@ -8676,7 +9059,8 @@ listing sessions to pick one to load."
              :session-id session-id
              :cwd (agent-shell--resolve-path (agent-shell-cwd))
              :mcp-servers (agent-shell--mcp-servers)
-             :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta)))
+             :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+             :system-prompt (agent-shell--system-prompt))
    :buffer (current-buffer)
    :on-success (lambda (acp-fork-response)
                  (let ((new-session-id (map-elt acp-fork-response 'sessionId)))
@@ -8696,13 +9080,10 @@ listing sessions to pick one to load."
                                         (propertize "Forked session" 'font-lock-face 'agent-shell-section-heading))
                     :expanded t
                     :body (or new-session-id ""))
-                   ;; Some agents (e.g. claude-agent-acp) fork by copying the
-                   ;; transcript only, returning neither models nor modes and
-                   ;; leaving the new session inactive (prompts fail with
-                   ;; "Session not found").  Resuming activates it and also
-                   ;; replays the forked history when loading.
-                   (if (or (map-elt (agent-shell--state) :supports-session-load)
-                           (map-elt (agent-shell--state) :supports-session-resume))
+                   ;; The fork is already active, so only load it when that
+                   ;; replays history.  Resuming would add nothing.
+                   (if (and agent-shell-session-fork-restore-history
+                            (agent-shell--use-session-load-p (agent-shell--state)))
                        (agent-shell--initiate-session-resume-by-id
                         :session-id new-session-id
                         :shell-buffer shell-buffer
@@ -8710,7 +9091,7 @@ listing sessions to pick one to load."
                         ;; The fork itself succeeded, so stay on it rather
                         ;; than falling back to picking another session.
                         :on-failure (lambda ()
-                                      (let ((text "Couldn't load forked session. Prompts may fail."))
+                                      (let ((text "Couldn't restore forked session history."))
                                         (message "%s" text)
                                         (agent-shell--update-bootstrapping-fragment
                                          :state (agent-shell--state)
@@ -8769,6 +9150,32 @@ message when a request fails or the agent repeats a cursor."
           :on-failure on-failure)))))
    :on-failure on-failure))
 
+(cl-defun agent-shell--select-session-via-function (&key acp-sessions)
+  "Return the session `agent-shell-session-strategy' picks from ACP-SESSIONS.
+
+The strategy must be a function.  Returns a session alist to load, nil
+to start a new session, or `:other-shell' (see
+`agent-shell--prompt-select-session').  A session ID not found in
+ACP-SESSIONS yields a minimal alist holding just its `sessionId'.
+
+For example, with a function returning (session-id . \"abc\"):
+
+  (agent-shell--select-session-via-function :acp-sessions nil)
+  => \\='((sessionId . \"abc\"))"
+  (pcase (funcall agent-shell-session-strategy
+                  (list (cons :sessions acp-sessions)))
+    ('new nil)
+    ('latest (seq-first acp-sessions))
+    ('prompt (agent-shell--prompt-select-session acp-sessions))
+    (`(session-id . ,(and id (pred stringp)))
+     (or (seq-find (lambda (acp-session)
+                     (equal (map-elt acp-session 'sessionId) id))
+                   acp-sessions)
+         (list (cons 'sessionId id))))
+    (result
+     (user-error "`agent-shell-session-strategy' function returned an unsupported value: %S"
+                 result))))
+
 (cl-defun agent-shell--initiate-session-list-and-load (&key shell-buffer on-session-init)
   "Try loading latest existing session with SHELL-BUFFER and ON-SESSION-INIT."
   (with-current-buffer (map-elt (agent-shell--state) :buffer)
@@ -8789,8 +9196,11 @@ message when a request fails or the agent repeats a cursor."
                                (pcase agent-shell-session-strategy
                                  ('new-deferred nil)
                                  ('new nil)
-                                 ('latest (car acp-sessions))
+                                 ('latest (seq-first acp-sessions))
                                  ('prompt (agent-shell--prompt-select-session acp-sessions))
+                                 ((pred functionp)
+                                  (agent-shell--select-session-via-function
+                                   :acp-sessions acp-sessions))
                                  (_ (message "Unknown session strategy '%s', starting a new session"
                                              agent-shell-session-strategy)
                                     nil))))
@@ -8830,12 +9240,14 @@ message when a request fails or the agent repeats a cursor."
                                                     :session-id acp-session-id
                                                     :cwd cwd
                                                     :mcp-servers mcp-servers
-                                                    :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta)))
+                                                    :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+                                                    :system-prompt (agent-shell--system-prompt))
                                                  (acp-make-session-resume-request
                                                   :session-id acp-session-id
                                                   :cwd cwd
                                                   :mcp-servers mcp-servers
-                                                  :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta)))))
+                                                  :meta (map-nested-elt (agent-shell--state) '(:agent-config :session-meta))
+                                                  :system-prompt (agent-shell--system-prompt))))
                                     :buffer (current-buffer)
                                     :on-success (lambda (acp-load-response)
                                                   (agent-shell--set-session-from-response
@@ -8943,6 +9355,50 @@ The agent config's `:mcp-servers' take precedence over the global
                       :overrides (agent-shell--eval-dynamic-values server)))
                    servers))))
 
+(defun agent-shell--system-prompt ()
+  "Return the system prompt string to send with session requests, or nil.
+
+The agent config's `:system-prompt' takes precedence over the global
+`agent-shell-system-prompt'.  Return nil if the agent does not
+advertise the `systemPrompt' session capability."
+  (when (map-elt agent-shell--state :supports-system-prompt)
+    (or (map-nested-elt agent-shell--state '(:agent-config :system-prompt))
+        agent-shell-system-prompt)))
+
+(cl-defun agent-shell--filter-notice (&key text)
+  "Return notice TEXT as `agent-shell-notice-filter-function' displays it.
+
+Return nil if the notice should be dropped.  The filter sees TEXT
+without its trailing newline, and the returned text always ends in one.
+
+A filter that signals or returns a non-string is reported via `message'
+and TEXT is displayed unfiltered, so a broken filter never loses
+notices.
+
+For example, with `agent-shell-notice-filter-function' set to upcase
+the text:
+
+  (agent-shell--filter-notice :text \"rate limited\\n\")
+  ;; => \"RATE LIMITED\\n\""
+  (let* ((text (string-remove-suffix "\n" text))
+         (filtered (condition-case-unless-debug err
+                       (if agent-shell-notice-filter-function
+                           (funcall agent-shell-notice-filter-function
+                                    `((:text . ,text)))
+                         text)
+                     (error
+                      (message "`agent-shell-notice-filter-function' failed: %S" err)
+                      text))))
+    (cond
+     ((null filtered)
+      nil)
+     ((stringp filtered)
+      (concat filtered "\n"))
+     (t
+      (message "`agent-shell-notice-filter-function' must return a string or nil, got: %S"
+               filtered)
+      (concat text "\n")))))
+
 (cl-defun agent-shell--subscribe-to-client-events (&key state)
   "Subscribe SHELL and STATE to ACP events."
   (let ((client (map-elt state :client)))
@@ -8959,16 +9415,18 @@ The agent config's `:mcp-servers' take precedence over the global
     (acp-subscribe-to-errors
      :client (map-elt state :client)
      :on-error (lambda (acp-error)
-                 (when (and (eq client (map-elt state :client))
-                            (buffer-live-p (map-elt state :buffer)))
+                 (when-let* (((eq client (map-elt state :client)))
+                             ((buffer-live-p (map-elt state :buffer)))
+                             (text (agent-shell--filter-notice
+                                    :text (or (map-elt acp-error 'message)
+                                              (map-elt acp-error 'data)
+                                              "Something is up ¯\\_ (ツ)_/¯"))))
                    (agent-shell--update-fragment
                     :state state
                     :block-id (format "%s-notices"
                                       (map-elt state :request-count))
                     :label-left (propertize "Notices" 'font-lock-face 'agent-shell-section-heading)
-                    :body (or (map-elt acp-error 'message)
-                              (map-elt acp-error 'data)
-                              "Something is up ¯\\_ (ツ)_/¯")
+                    :body text
                     :append t
                     :above-last-prompt (not (shell-maker-busy))))))
     (acp-subscribe-to-notifications
@@ -9489,9 +9947,12 @@ reads the buffer's prompt capabilities."
                     :last-entry-type (map-elt (agent-shell--state) :last-entry-type)
                     :file-path agent-shell--transcript-file)
                    ;; Tool call details are no longer needed after
-                   ;; a session prompt request is finished.
+                   ;; a session prompt request is finished, unless
+                   ;; their updates are still arriving out of turn.
                    ;; Avoid accumulating them unnecessarily.
-                   (map-put! (agent-shell--state) :tool-calls nil)
+                   (map-put! (agent-shell--state) :tool-calls
+                             (agent-shell--unfinished-tool-calls
+                              :tool-calls (map-elt (agent-shell--state) :tool-calls)))
                    (agent-shell-elicitation--clear :state (agent-shell--state))
                    ;; The turn is over, so nothing is active any more: fold
                    ;; the last activity group `latest' left expanded.
@@ -9509,7 +9970,9 @@ reads the buffer's prompt capabilities."
                         :state (agent-shell--state)
                         :block-id (format "%s-usage" (map-elt (agent-shell--state) :request-count))
                         :label-left (propertize "Usage" 'font-lock-face 'agent-shell-section-heading)
-                        :body (agent-shell--format-usage (map-elt (agent-shell--state) :usage) t)
+                        :body (funcall agent-shell-usage-format-function
+                                       (map-elt (agent-shell--state) :usage))
+                        :expanded agent-shell-usage-expand-by-default
                         :create-new t))
                      (unless success
                        (agent-shell--update-fragment
@@ -9569,6 +10032,12 @@ Continue?" (agent-shell--prompt-queue-summary)))
                    (agent-shell--separate-transcript-after-agent-message
                     :last-entry-type (map-elt agent-shell--state :last-entry-type)
                     :file-path agent-shell--transcript-file)
+                   ;; The turn is over, so tidy up its tool calls and
+                   ;; forms just as a successful turn does.
+                   (map-put! agent-shell--state :tool-calls
+                             (agent-shell--unfinished-tool-calls
+                              :tool-calls (map-elt agent-shell--state :tool-calls)))
+                   (agent-shell-elicitation--clear :state agent-shell--state)
                    ;; An interrupted turn leaves no group active either.
                    (agent-shell--collapse-expanded-activity-group agent-shell--state)
                    ;; Display pending requests on failure.
@@ -9609,6 +10078,9 @@ Resolution order:
 4. If there are shells in current project, return the first one found.
 5. Otherwise, ask user to pick one.
 
+While `project-switch-project' runs the command for a project, steps 2
+and 3 are skipped and step 4 looks in that project.
+
 When NO-CREATE is nil (default), prompt to create a new shell if none exists.
 When NO-CREATE is non-nil, return existing shell or nil/error if none exists.
 When NO-ERROR is non-nil, return nil instead of raising an error.
@@ -9618,12 +10090,19 @@ Returns a buffer object or nil."
          ;; and reused when creating one (which only happens after that), since
          ;; `agent-shell-cwd-function' may be expensive or interactive.
          (cwd nil)
-         (shell-buffer (or (agent-shell-viewport--shell-buffer
-                            (or viewport-buffer (current-buffer)))
-                           (if (derived-mode-p 'agent-shell-mode)
+         ;; A project chosen with `project-switch-project' outranks the
+         ;; shell or viewport it was chosen from.
+         (shell-buffer (or (when (or viewport-buffer
+                                     (not project-current-directory-override))
+                             (agent-shell-viewport--shell-buffer
+                              (or viewport-buffer (current-buffer))))
+                           (if (and (not project-current-directory-override)
+                                    (derived-mode-p 'agent-shell-mode))
                                (current-buffer)
                              (seq-first (agent-shell-project-buffers
-                                         (setq cwd (agent-shell-cwd))))))))
+                                         (setq cwd (if project-current-directory-override
+                                                       (agent-shell--new-shell-cwd)
+                                                     (agent-shell-cwd)))))))))
     (if shell-buffer
         shell-buffer
       (if no-create
@@ -10051,6 +10530,7 @@ Otherwise, invoke `yank' with ARG as usual.
 
 Needs external utilities.  See `agent-shell-clipboard-image-handlers'
 for details."
+  (declare (modes agent-shell-mode))
   (interactive "*P")
   (if-let* (((window-system))
             (screenshots-dir (agent-shell--dot-subdir "screenshots"))
@@ -11273,6 +11753,7 @@ property tells `agent-shell--filter-buffer-substring' to drop the
      0 (length rendered)
      (list 'wrap-prefix wrap
            'face 'agent-shell-markdown-blockquote
+           'font-lock-face 'agent-shell-markdown-blockquote
            'agent-shell-block-quote t)
      rendered)
     (while (string-match (rx line-start ">") rendered pos)
@@ -11367,11 +11848,16 @@ indicator (see `agent-shell-busy-indicator-frames' and
 `agent-shell-prompt-busy-frames') costs no redisplay while busy.
 
 For example, with both set to \"(busy)\", a turn redraws on its starting
-tick, its first busy tick and its ending tick, and on none in between."
+tick, its first busy tick and its ending tick, and on none in between.
+
+Busy ticks landing mid-redisplay (see `agent-shell--text-change-unsafe-p')
+are skipped; the next one catches up."
   (let ((shell-frames nil)
         (viewport-frames nil))
     (lambda (_heartbeat status)
       (when-let* (((buffer-live-p shell-buffer))
+                  ((not (and (eq status 'busy)
+                             (agent-shell--text-change-unsafe-p))))
                   (frames (with-current-buffer shell-buffer
                             (list (agent-shell--busy-indicator-frame)
                                   (agent-shell-chat--busy-frame)
@@ -11461,14 +11947,58 @@ popup."
      (reverse (agent-shell--get-available-thought-levels (agent-shell--state))))
     menu))
 
+(defun agent-shell--mode-line-config-option-menu (option)
+  "Build a menu keymap for selecting a value of config OPTION.
+
+For example: a \"Speed\" OPTION shows a popup with Standard, Fast and
+Ultrafast, with its current value checked."
+  (let ((menu (make-sparse-keymap (map-elt option :name)))
+        (shell-buffer (agent-shell--shell-buffer)))
+    (seq-do
+     (lambda (choice)
+       (define-key menu (vector (intern (concat "value-" (map-elt (cdr choice) :value))))
+                   `(menu-item ,(car choice)
+                               (lambda () (interactive)
+                                 (with-current-buffer ,shell-buffer
+                                   (agent-shell--set-session-config-option
+                                    :config-id ,(map-elt option :id)
+                                    :value ,(map-elt (cdr choice) :value))))
+                               :button (:toggle . ,(equal (map-elt (cdr choice) :value)
+                                                          (map-elt option :current-value))))))
+     (reverse (agent-shell--config-option-value-choices option)))
+    menu))
+
+(defun agent-shell--mode-line-more-menu-items (menu)
+  "Return MENU with a submenu added for each of `agent-shell--more-config-options'.
+
+Each submenu is labelled with the option name and its current value,
+for example \"Speed (Ultrafast)\"."
+  (seq-do
+   (lambda (option)
+     (define-key menu (vector (intern (concat "config-" (map-elt option :id))))
+                 `(menu-item ,(format "%s (%s)"
+                                      (map-elt option :name)
+                                      (agent-shell--config-option-value-name
+                                       option (map-elt option :current-value)))
+                             ,(agent-shell--mode-line-config-option-menu option))))
+   (reverse (agent-shell--more-config-options (agent-shell--state))))
+  menu)
+
+(defun agent-shell--mode-line-more-menu ()
+  "Build a menu keymap for the session options lacking a header segment.
+
+Clicking the \"(+N)\" count after the text header settings shows this popup."
+  (agent-shell--mode-line-more-menu-items (make-sparse-keymap "More")))
+
 (defun agent-shell--mode-line-combined-menu ()
   "Build a combined menu keymap exposing all session settings.
 
 The graphical SVG header renders as a single image, so clicks cannot
 target individual segments.  Clicking anywhere on it pops up this menu,
 which groups the per-segment menus (LLM model, thought level, session
-mode) into submenus."
-  (let ((menu (make-sparse-keymap "Agent shell")))
+mode) into submenus, followed by the remaining session options."
+  (let ((menu (agent-shell--mode-line-more-menu-items
+               (make-sparse-keymap "Agent shell"))))
     (when (agent-shell-get-mode-name (agent-shell--state))
       (define-key menu [mode]
                   `(menu-item "Session mode" ,(agent-shell--mode-line-mode-menu))))
@@ -11839,7 +12369,9 @@ with ON-SUCCESS function."
     ("C" "Interrupt" agent-shell-interrupt :transient t)]
    ["Shell"
     ("b" "Toggle" agent-shell-toggle :transient t)
-    ("N" "New shell" agent-shell-new-shell)]])
+    ("N" "New shell" agent-shell-new-shell)]]
+  (interactive nil agent-shell-mode)
+  (transient-setup 'agent-shell-help-menu))
 
 ;;; Transcript
 
@@ -12113,6 +12645,7 @@ ephemeral status such as the pending prompt queue."
   "Narrow to the last COUNT navigatable blocks in the current buffer.
 The buffer must be an `agent-shell-mode' buffer.  Narrow from the
 start of the COUNTth-from-last navigatable block to `point-max'."
+  (declare (modes agent-shell-mode))
   (interactive "P")
   (unless (derived-mode-p 'agent-shell-mode)
     (error "Not in an agent-shell buffer"))
@@ -12268,35 +12801,50 @@ For example:
 
 (defun agent-shell--realign-rendered (buffer)
   "Re-align BUFFER's window-relative markdown: tables and images.
-Deferred worker for `agent-shell--realign-on-change'."
+Deferred worker for `agent-shell--realign-on-change'.  Reschedules
+itself when run mid-redisplay (see `agent-shell--text-change-unsafe-p')."
   (when (buffer-live-p buffer)
     (with-current-buffer buffer
-      (setq agent-shell--realign-timer nil)
-      (agent-shell-markdown-rerender-tables)
-      (agent-shell-markdown-rerender-images))))
+      (if (agent-shell--text-change-unsafe-p)
+          (setq agent-shell--realign-timer
+                (run-with-idle-timer 0.15 nil #'agent-shell--realign-rendered
+                                     buffer))
+        (setq agent-shell--realign-timer nil)
+        (agent-shell-markdown-rerender-tables)
+        (agent-shell-markdown-rerender-images)))))
 
 (defun agent-shell--realign-on-change (window)
-  "Re-align the current buffer's window-relative markdown shown in WINDOW.
+  "Re-align the window-relative markdown of the buffer shown in WINDOW.
 
 Installed buffer-locally on `window-size-change-functions' and
-`window-buffer-change-functions' (whose buffer-local values are
-called with the window, the buffer current), so it runs only for
-shell windows.  Table column widths and percentage image sizes are
-measured against the display, so a resize or first display can change
-them; schedule a re-render on any such change.  What actually needs
-re-doing is decided per-item by `agent-shell-markdown-rerender-tables'
-and `agent-shell-markdown-rerender-images' (via their stored widths),
+`window-buffer-change-functions', so it runs only for shell windows.
+Acts on WINDOW's buffer rather than the current one: before Emacs 31
+these hooks run with whatever buffer redisplay had current (usually
+the selected window's).  Since Emacs 31 the buffer-change hook also
+runs for a buffer removed from WINDOW, in which case WINDOW's buffer
+is some other buffer; skip it unless it re-aligns too.
+
+Table column widths and percentage image sizes are measured against
+the display, so a resize or first display can change them; schedule a
+re-render on any such change.  What actually needs re-doing is decided
+per-item by `agent-shell-markdown-rerender-tables' and
+`agent-shell-markdown-rerender-images' (via their stored widths),
 so this can fire freely: it also catches content rendered while the
 buffer was off-screen and then brought back into a same-width window.
 Deferred to an idle timer, which also debounces a drag-resize into a
 single re-render, because modifying a buffer from within these
 redisplay hooks is unsafe."
-  (when (window-live-p window)
-    (when (timerp agent-shell--realign-timer)
-      (cancel-timer agent-shell--realign-timer))
-    (setq agent-shell--realign-timer
-          (run-with-idle-timer 0.15 nil #'agent-shell--realign-rendered
-                               (current-buffer)))))
+  (when-let* (((window-live-p window))
+              (buffer (window-buffer window))
+              ((memq #'agent-shell--realign-on-change
+                     (buffer-local-value 'window-size-change-functions
+                                         buffer))))
+    (with-current-buffer buffer
+      (when (timerp agent-shell--realign-timer)
+        (cancel-timer agent-shell--realign-timer))
+      (setq agent-shell--realign-timer
+            (run-with-idle-timer 0.15 nil #'agent-shell--realign-rendered
+                                 buffer)))))
 
 (defun agent-shell--enable-realign ()
   "Keep the current buffer's rendered markdown aligned to its window.

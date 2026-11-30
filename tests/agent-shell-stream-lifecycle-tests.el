@@ -14,6 +14,7 @@
   (list (cons :buffer (current-buffer))
         (cons :client (list 'client))
         (cons :session (list (cons :id "stream-lifecycle-session")))
+        (cons :tool-calls nil)
         (cons :stream-render-timer nil)
         (cons :stream-render-pending nil)
         (cons :stream-render-generation nil)
